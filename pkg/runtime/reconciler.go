@@ -879,6 +879,48 @@ func (r *resourceReconciler) ensureConditions(
 		ackcondition.SetSynced(res, condStatus, &condMessage, &condReason)
 	}
 
+	ensureReadyCondition(res)
+}
+
+// ensureDeletingReadyCondition sets the Ready condition of a resource whose
+// deletion has not completed: the AWS delete failed, is still in progress, or
+// the finalizer could not be removed. Without this, the resource keeps the
+// Ready=True condition of its last Sync while it is stuck in deletion.
+//
+// Ready is set to False, with the message of the ACK.Terminal or
+// ACK.Recoverable condition when there is one, or of an ACK.ResourceSynced=False
+// condition set during this delete attempt (for example by a delete hook
+// waiting for the AWS resource to reach a deletable state).
+//
+// ACK.ResourceSynced is deliberately left as it is: generated reference
+// resolution requires the referenced resource to be ACK.ResourceSynced=True,
+// and a resource being deleted together with the resource it references (a
+// Route53 RecordSet and its HostedZone) needs to resolve that reference to
+// identify itself in AWS.
+//
+// It returns a copy of latest, or of current if latest is nil, so that the
+// status patch in HandleReconcileError is never empty.
+func ensureDeletingReadyCondition(
+	current acktypes.AWSResource,
+	latest acktypes.AWSResource,
+) acktypes.AWSResource {
+	if ackcompare.IsNil(latest) {
+		latest = current
+	}
+	// current may share its underlying object with the desired resource that
+	// HandleReconcileError uses as the base of the status patch.
+	latest = latest.DeepCopy()
+
+	ensureReadyCondition(latest)
+	if ready := ackcondition.Ready(latest); ready == nil || ready.Status != corev1.ConditionFalse {
+		ackcondition.SetReady(latest, corev1.ConditionFalse, &ackcondition.DeletingMessage, &ackcondition.DeletingReason)
+	}
+	return latest
+}
+
+// ensureReadyCondition sets the Ready condition from the ACK.Terminal,
+// ACK.Recoverable and ACK.ResourceSynced conditions of the resource.
+func ensureReadyCondition(res acktypes.AWSResource) {
 	terminal := ackcondition.Terminal(res)
 	recoverable := ackcondition.Recoverable(res)
 	synced := ackcondition.Synced(res)
@@ -1683,15 +1725,20 @@ func (r *resourceReconciler) deleteResource(
 	ctx context.Context,
 	rm acktypes.AWSResourceManager,
 	current acktypes.AWSResource,
-) (acktypes.AWSResource, error) {
+) (latest acktypes.AWSResource, err error) {
 	// TODO(jaypipes): Handle all dependent resources. The AWSResource
 	// interface needs to get some methods that return schema relationships,
 	// first though
-	var err error
 	rlog := ackrtlog.FromContext(ctx)
 	exit := rlog.Trace("r.deleteResource")
 	defer func() {
 		exit(err)
+	}()
+	// While the resource is not deleted, it must not report Ready=True.
+	defer func() {
+		if err != nil {
+			latest = ensureDeletingReadyCondition(current, latest)
+		}
 	}()
 
 	rlog.Enter("rm.ReadOne")
@@ -1701,6 +1748,11 @@ func (r *resourceReconciler) deleteResource(
 		if err == ackerr.NotFound {
 			// If the aws resource is not found, remove finalizer
 			return current, r.setResourceUnmanaged(ctx, rm, current)
+		}
+		// A generated ReadOne returns the resource with an ACK.Recoverable or
+		// ACK.Terminal condition describing the error: keep it.
+		if ackcompare.IsNotNil(observed) {
+			return observed, err
 		}
 		return current, err
 	}
@@ -1719,7 +1771,7 @@ func (r *resourceReconciler) deleteResource(
 	// the call to compute the patch below against.
 	beforeDelete := observed.DeepCopy()
 	rlog.Enter("rm.Delete")
-	latest, err := rm.Delete(ctx, observed)
+	latest, err = rm.Delete(ctx, observed)
 	rlog.Exit("rm.Delete", err)
 	if ackcompare.IsNotNil(latest) {
 		// The Delete operation may be asynchronous and the resource manager

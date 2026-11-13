@@ -3546,6 +3546,7 @@ func TestPreDeleteSync_UpdateAndDeleteBothFail(t *testing.T) {
 	desired.On("ReplaceConditions", mock.Anything).Return()
 
 	observed, _ := newMockRes()
+	statefulConditions(observed, nil)
 
 	rd.On("IsManaged", mock.Anything).Return(true)
 	rd.On("ResourceFromRuntimeObject", mock.Anything).Return(desired)
@@ -4802,4 +4803,188 @@ func TestReconcile_ShutdownDuringDelayedReadOneAfterCreate(t *testing.T) {
 		statusWriter.AssertCalled(t, "Patch", withoutCancelContextMatcher, createdRTObj, mock.AnythingOfType("*client.mergeFromPatch"))
 		assert.Equal(t, shutdownGracePeriod, patchedAt.Sub(shutdownAt))
 	})
+}
+
+// statefulConditions makes the mocked resource's Conditions method return
+// what ReplaceConditions last stored, starting with initial.
+func statefulConditions(res *ackmocks.AWSResource, initial []*ackv1alpha1.Condition) {
+	state := initial
+	res.On("Conditions").Return(func() []*ackv1alpha1.Condition { return state })
+	res.On("ReplaceConditions", mock.AnythingOfType("[]*v1alpha1.Condition")).Run(func(args mock.Arguments) {
+		state = args.Get(0).([]*ackv1alpha1.Condition)
+	}).Return()
+}
+
+// TestReconcile_DeleteNotCompleteSetsReadyFalse verifies that a resource whose
+// AWS delete fails or is still in progress does not keep the Ready=True
+// condition of its last Sync, that ACK.ResourceSynced is left as it is (so
+// resources deleted together with it can still resolve their references to
+// it), and that the status is written even when Delete returns no resource.
+func TestReconcile_DeleteNotCompleteSetsReadyFalse(t *testing.T) {
+	ctx := context.TODO()
+	errConflict := errors.New("DeleteConflict: Cannot delete a policy attached to entities.")
+	errThrottled := errors.New("Throttling: Rate exceeded")
+	hookMsg := "Distribution is in 'InProgress' status"
+
+	conds := func(cs ...*ackv1alpha1.Condition) []*ackv1alpha1.Condition { return cs }
+	cond := func(t ackv1alpha1.ConditionType, s corev1.ConditionStatus, msg string) *ackv1alpha1.Condition {
+		return &ackv1alpha1.Condition{Type: t, Status: s, Message: &msg}
+	}
+	lastSync := func() []*ackv1alpha1.Condition {
+		return conds(
+			cond(ackv1alpha1.ConditionTypeResourceSynced, corev1.ConditionTrue, ackcondition.SyncedMessage),
+			cond(ackv1alpha1.ConditionTypeReady, corev1.ConditionTrue, ackcondition.SyncedMessage),
+		)
+	}
+	withLastSync := func(cs ...*ackv1alpha1.Condition) []*ackv1alpha1.Condition {
+		return append(cs, lastSync()...)
+	}
+
+	for _, tc := range []struct {
+		name string
+		// readOneErr, when set, makes ReadOne fail and return a resource
+		// with readOneReturns as its conditions.
+		readOneErr     error
+		readOneReturns []*ackv1alpha1.Condition
+		// conditions on the resource returned by Delete; nil means Delete
+		// returns no resource
+		deleteReturns []*ackv1alpha1.Condition
+		deleteErr     error
+
+		wantErr         error
+		wantPatched     string // "desired", "readOne" or "delete"
+		wantSynced      corev1.ConditionStatus
+		wantSyncedMsg   string
+		wantReadyMsg    string
+		wantReadyReason string
+	}{
+		{
+			name:            "Delete returns the resource with a recoverable error",
+			deleteReturns:   withLastSync(cond(ackv1alpha1.ConditionTypeRecoverable, corev1.ConditionTrue, errConflict.Error())),
+			deleteErr:       errConflict,
+			wantErr:         errConflict,
+			wantPatched:     "delete",
+			wantSynced:      corev1.ConditionTrue,
+			wantSyncedMsg:   ackcondition.SyncedMessage,
+			wantReadyMsg:    errConflict.Error(),
+			wantReadyReason: string(ackv1alpha1.ConditionTypeRecoverable),
+		},
+		{
+			name:            "Delete returns no resource",
+			deleteErr:       errConflict,
+			wantErr:         errConflict,
+			wantPatched:     "desired",
+			wantSynced:      corev1.ConditionTrue,
+			wantSyncedMsg:   ackcondition.SyncedMessage,
+			wantReadyMsg:    ackcondition.DeletingMessage,
+			wantReadyReason: ackcondition.DeletingReason,
+		},
+		{
+			name:            "Delete returns a terminal error",
+			deleteReturns:   withLastSync(cond(ackv1alpha1.ConditionTypeTerminal, corev1.ConditionTrue, "InvalidParameter")),
+			deleteErr:       ackerr.Terminal,
+			wantErr:         ackerr.Terminal,
+			wantPatched:     "delete",
+			wantSynced:      corev1.ConditionTrue,
+			wantSyncedMsg:   ackcondition.SyncedMessage,
+			wantReadyMsg:    "InvalidParameter",
+			wantReadyReason: string(ackv1alpha1.ConditionTypeTerminal),
+		},
+		{
+			name: "a delete hook set ACK.ResourceSynced=False",
+			deleteReturns: conds(
+				cond(ackv1alpha1.ConditionTypeResourceSynced, corev1.ConditionFalse, hookMsg),
+				cond(ackv1alpha1.ConditionTypeReady, corev1.ConditionTrue, ackcondition.SyncedMessage),
+			),
+			deleteErr:     requeue.NeededAfter(errors.New("waiting for distribution"), time.Second),
+			wantPatched:   "delete",
+			wantSynced:    corev1.ConditionFalse,
+			wantSyncedMsg: hookMsg,
+			wantReadyMsg:  hookMsg,
+		},
+		{
+			name:            "ReadOne fails and returns the resource with a recoverable error",
+			readOneErr:      errThrottled,
+			readOneReturns:  withLastSync(cond(ackv1alpha1.ConditionTypeRecoverable, corev1.ConditionTrue, errThrottled.Error())),
+			wantErr:         errThrottled,
+			wantPatched:     "readOne",
+			wantSynced:      corev1.ConditionTrue,
+			wantSyncedMsg:   ackcondition.SyncedMessage,
+			wantReadyMsg:    errThrottled.Error(),
+			wantReadyReason: string(ackv1alpha1.ConditionTypeRecoverable),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require := require.New(t)
+			assert := assert.New(t)
+
+			desired, desiredRTObj, meta := resourceMocks()
+			meta.SetAnnotations(map[string]string{ackv1alpha1.AnnotationDeletionPolicy: "delete"})
+			statefulConditions(desired, lastSync())
+			desired.On("IsBeingDeleted").Return(true)
+
+			// Like a generated ReadOne, the observed resource carries the
+			// conditions of the CR.
+			observed, observedRTObj, _ := resourceMocks()
+			patched := map[string]*ctrlrtclientmock.Object{"desired": desiredRTObj, "readOne": observedRTObj}
+
+			rm := &ackmocks.AWSResourceManager{}
+			rm.On("ResolveReferences", ctx, nil, desired).Return(desired, false, nil)
+			if tc.readOneErr != nil {
+				statefulConditions(observed, tc.readOneReturns)
+				rm.On("ReadOne", ctx, desired).Return(observed, tc.readOneErr)
+			} else {
+				statefulConditions(observed, lastSync())
+				rm.On("ReadOne", ctx, desired).Return(observed, nil)
+			}
+			if tc.deleteReturns != nil {
+				deleted, deletedRTObj, _ := resourceMocks()
+				statefulConditions(deleted, tc.deleteReturns)
+				rm.On("Delete", ctx, observed).Return(deleted, tc.deleteErr)
+				patched["delete"] = deletedRTObj
+			} else {
+				rm.On("Delete", ctx, observed).Return(nil, tc.deleteErr)
+			}
+			rm.On("ClearResolvedReferences", mock.Anything).Return(func(r acktypes.AWSResource) acktypes.AWSResource { return r })
+			rm.On("FilterSystemTags", mock.Anything, mock.Anything)
+
+			rmf, rd := managedResourceManagerFactoryMocks(desired, observed)
+			rd.On("IsManaged", desired).Return(true)
+			rd.On("Delta", mock.Anything, mock.Anything).Return(ackcompare.NewDelta())
+			r, kc, _ := reconcilerMocks(rmf)
+			rr := r.(*resourceReconciler)
+			kc.On("Patch", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+			statusWriter := &ctrlrtclientmock.SubResourceWriter{}
+			kc.On("Status").Return(statusWriter)
+			statusWriter.On("Patch", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+
+			latest, err := rr.reconcile(ctx, rm, desired)
+			if tc.wantErr != nil {
+				require.ErrorIs(err, tc.wantErr)
+			} else {
+				require.Error(err)
+			}
+			require.NotNil(latest)
+			if tc.readOneErr != nil {
+				rm.AssertNotCalled(t, "Delete", mock.Anything, mock.Anything)
+			}
+
+			_, _ = rr.HandleReconcileError(ctx, desired, latest, err)
+			statusWriter.AssertCalled(t, "Patch", mock.Anything, patched[tc.wantPatched], mock.Anything)
+
+			synced := ackcondition.Synced(latest)
+			require.NotNil(synced)
+			assert.Equal(tc.wantSynced, synced.Status)
+			assert.Equal(tc.wantSyncedMsg, *synced.Message)
+
+			ready := ackcondition.Ready(latest)
+			require.NotNil(ready)
+			assert.Equal(corev1.ConditionFalse, ready.Status)
+			assert.Equal(tc.wantReadyMsg, *ready.Message)
+			if tc.wantReadyReason != "" {
+				require.NotNil(ready.Reason)
+				assert.Equal(tc.wantReadyReason, *ready.Reason)
+			}
+		})
+	}
 }
