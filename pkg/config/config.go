@@ -422,6 +422,10 @@ func (cfg *Config) Validate(ctx context.Context, options ...Option) error {
 		return fmt.Errorf("cannot enable feature gate '%s' when flag '%s' is set to true", featuregate.IAMRoleSelector, flagEnableCARM)
 	}
 
+	if cfg.FeatureGates.IsEnabled(featuregate.IAMRoleSelectorSessionTags) && !cfg.FeatureGates.IsEnabled(featuregate.IAMRoleSelector) {
+		return fmt.Errorf("cannot enable feature gate '%s' without feature gate '%s'", featuregate.IAMRoleSelectorSessionTags, featuregate.IAMRoleSelector)
+	}
+
 	return nil
 }
 
