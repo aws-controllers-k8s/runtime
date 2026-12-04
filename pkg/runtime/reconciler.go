@@ -391,6 +391,11 @@ func (r *resourceReconciler) Reconcile(ctx context.Context, req ctrlrt.Request) 
 			}
 			acctID = ackv1alpha1.AWSAccountID(parsedARN.AccountID)
 		}
+		// If no role selectors matched, reset to the controller's account ID so that the cross-account
+		// check below appropriately fails.
+		if len(selectors) == 0 && roleARN == "" {
+			acctID = ackv1alpha1.AWSAccountID(r.cfg.AccountID)
+		}
 	}
 
 	region := r.getRegion(desired)

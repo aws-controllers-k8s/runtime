@@ -72,15 +72,16 @@ type managerForCall struct {
 // server answers the LISTs of IAMRoleSelectors and namespaces only once
 // release is closed.
 type irsFixture struct {
-	r         *resourceReconciler
-	req       ctrlrt.Request
-	dyn       *dynamicfake.FakeDynamicClient
-	irsCache  *iamroleselector.Cache
-	release   chan struct{}
-	sc        *ackmocks.ServiceController
-	sw        *ctrlrtclientmock.SubResourceWriter
-	calls     []managerForCall
-	createdIn []string
+	r              *resourceReconciler
+	req            ctrlrt.Request
+	dyn            *dynamicfake.FakeDynamicClient
+	irsCache       *iamroleselector.Cache
+	release        chan struct{}
+	sc             *ackmocks.ServiceController
+	sw             *ctrlrtclientmock.SubResourceWriter
+	calls          []managerForCall
+	createdIn      []string
+	ownerAccountID *ackv1alpha1.AWSAccountID
 }
 
 // newIRSFixture builds an irsFixture. crdInstalled says whether the API
@@ -146,10 +147,10 @@ func newIRSFixture(t *testing.T, crdInstalled bool) *irsFixture {
 	cr.SetKind("Book")
 	cr.SetNamespace("team-a")
 	cr.SetName("mybook")
-	var ownerAccount *ackv1alpha1.AWSAccountID
+	f := &irsFixture{dyn: dyn, irsCache: irsCache, release: release}
 	ids := &ackmocks.AWSResourceIdentifiers{}
 	ids.On("Region").Return(nil)
-	ids.On("OwnerAccountID").Return(func() *ackv1alpha1.AWSAccountID { return ownerAccount })
+	ids.On("OwnerAccountID").Return(func() *ackv1alpha1.AWSAccountID { return f.ownerAccountID })
 	ids.On("ARN").Return(nil)
 	desired := &ackmocks.AWSResource{}
 	desired.On("MetaObject").Return(cr)
@@ -170,7 +171,6 @@ func newIRSFixture(t *testing.T, crdInstalled bool) *irsFixture {
 
 	// The resource manager the reconciler gets is bound to an account and a
 	// role. Create records where the resource lands.
-	f := &irsFixture{dyn: dyn, irsCache: irsCache, release: release}
 	newRM := func(acct ackv1alpha1.AWSAccountID) *ackmocks.AWSResourceManager {
 		rm := &ackmocks.AWSResourceManager{}
 		rm.On("ResolveReferences", mock.Anything, mock.Anything, mock.Anything).Return(desired, false, nil)
@@ -179,7 +179,7 @@ func newIRSFixture(t *testing.T, crdInstalled bool) *irsFixture {
 		rm.On("Create", mock.Anything, mock.Anything).Run(func(mock.Arguments) {
 			f.createdIn = append(f.createdIn, string(acct))
 			a := acct
-			ownerAccount = &a // the generated manager sets status.ackResourceMetadata.ownerAccountID
+			f.ownerAccountID = &a // the generated manager sets status.ackResourceMetadata.ownerAccountID
 		}).Return(desired, nil)
 		rm.On("ReadOne", mock.Anything, mock.Anything).Return(desired, nil)
 		rm.On("ClearResolvedReferences", mock.Anything).Return(func(r acktypes.AWSResource) acktypes.AWSResource { return r })
@@ -283,4 +283,34 @@ func TestReconcile_IAMRoleSelectorCRDNotInstalled(t *testing.T) {
 	require.Len(t, f.calls, 1)
 	assert.Equal(t, managerForCall{irsControllerAccount, "eu-central-1", ""}, f.calls[0])
 	assert.Equal(t, []string{irsControllerAccount}, f.createdIn)
+}
+
+// If the ownerAccountID is different while using role selectors then there should be
+// a terminal condition on the resource instead of using the resource's own role to reconcile.
+func TestReconcile_IAMRoleSelectorNoMatchOwnedByOtherAccount(t *testing.T) {
+	f := newIRSFixture(t, false)
+	f.sync(t)
+	team := ackv1alpha1.AWSAccountID(irsTeamAccount)
+	f.ownerAccountID = &team
+
+	_, err := f.r.Reconcile(context.Background(), f.req)
+	require.Error(t, err)
+	var terminal *ackerr.TerminalError
+	require.ErrorAs(t, err, &terminal)
+	assert.Contains(t, err.Error(), "already exists in account "+irsTeamAccount)
+	assert.Contains(t, err.Error(), "is in account "+irsControllerAccount)
+	assert.Empty(t, f.calls, "no resource manager for a resource owned by another account")
+	assert.Empty(t, f.createdIn, "no resource created in the controller's account")
+}
+
+func TestReconcile_IAMRoleSelectorNoMatchOwnedByControllerAccount(t *testing.T) {
+	f := newIRSFixture(t, false)
+	f.sync(t)
+	ctrl := ackv1alpha1.AWSAccountID(irsControllerAccount)
+	f.ownerAccountID = &ctrl
+
+	_, err := f.r.Reconcile(context.Background(), f.req)
+	require.NoError(t, err)
+	require.Len(t, f.calls, 1)
+	assert.Equal(t, managerForCall{irsControllerAccount, "eu-central-1", ""}, f.calls[0])
 }
