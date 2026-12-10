@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
@@ -29,6 +30,7 @@ import (
 	"k8s.io/client-go/rest"
 	ctrlrt "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
+	ctrlrtmanager "sigs.k8s.io/controller-runtime/pkg/manager"
 
 	ackv1alpha1 "github.com/aws-controllers-k8s/runtime/apis/core/v1alpha1"
 	ackcfg "github.com/aws-controllers-k8s/runtime/pkg/config"
@@ -302,7 +304,7 @@ func (c *serviceController) BindControllerManager(mgr ctrlrt.Manager, cfg ackcfg
 		}
 	}
 
-	for _, rmf := range filteredRMFs {
+	bind := func(rmf acktypes.AWSResourceManagerFactory) error {
 		rec := NewReconciler(c, rmf, c.log, cfg, c.metrics, carmCache, irsCache)
 		if err := rec.BindControllerManager(mgr); err != nil {
 			return err
@@ -317,9 +319,78 @@ func (c *serviceController) BindControllerManager(mgr ctrlrt.Manager, cfg ackcfg
 			}
 			c.resourceFieldExportReconcilers = append(c.resourceFieldExportReconcilers, feRec)
 		}
+		return nil
+	}
+
+	for _, rmf := range filteredRMFs {
+		if cfg.LazyBindReconcilers {
+			gvk := rmf.ResourceDescriptor().GroupVersionKind()
+			installed, err := crdInstalled(mgr, gvk)
+			if err != nil {
+				return fmt.Errorf("checking if CRD for %s is installed: %w", gvk, err)
+			}
+			if !installed {
+				c.log.Info("CRD not installed, deferring reconciler binding", "kind", gvk.Kind)
+				if err := mgr.Add(c.lazyBinder(mgr, rmf, cfg.LazyBindRetryInterval, bind)); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		if err := bind(rmf); err != nil {
+			return err
+		}
 	}
 
 	return nil
+}
+
+// crdInstalled returns whether the cluster serves the given GVK.
+func crdInstalled(mgr ctrlrt.Manager, gvk schema.GroupVersionKind) (bool, error) {
+	_, err := mgr.GetRESTMapper().RESTMapping(gvk.GroupKind(), gvk.Version)
+	if err == nil {
+		return true, nil
+	}
+	if meta.IsNoMatchError(err) {
+		return false, nil
+	}
+	return false, err
+}
+
+// lazyBinder returns a manager Runnable that waits for the resource's CRD to
+// be installed and then binds its reconciler. A bind failure is returned to
+// the manager, which shuts down gracefully and returns the error from Start.
+func (c *serviceController) lazyBinder(
+	mgr ctrlrt.Manager,
+	rmf acktypes.AWSResourceManagerFactory,
+	interval time.Duration,
+	bind func(acktypes.AWSResourceManagerFactory) error,
+) ctrlrtmanager.Runnable {
+	gvk := rmf.ResourceDescriptor().GroupVersionKind()
+	log := c.log.WithValues("kind", gvk.Kind, "group", gvk.Group)
+	return ctrlrtmanager.RunnableFunc(func(ctx context.Context) error {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			installed, err := crdInstalled(mgr, gvk)
+			if err != nil {
+				log.Error(err, "error checking if CRD is installed, will retry")
+			} else if installed {
+				log.Info("CRD is now installed, binding reconciler")
+				c.metaLock.Lock()
+				defer c.metaLock.Unlock()
+				if err := bind(rmf); err != nil {
+					return fmt.Errorf("binding reconciler for %s: %w", gvk, err)
+				}
+				return nil
+			}
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-ticker.C:
+			}
+		}
+	})
 }
 
 // GetMetadata returns the metadata associated with the service controller.
