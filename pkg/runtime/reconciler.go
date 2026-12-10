@@ -601,9 +601,31 @@ func (r *resourceReconciler) reconcile(
 			// If the ReadOnly feature gate is enabled, and the resource is read-only,
 			// we don't delete the resource.
 			!(r.cfg.FeatureGates.IsEnabled(featuregate.ReadOnlyResources) && IsReadOnly(res)) {
-			// Resolve references before deleting the resource.
-			// Ignore any errors while resolving the references
-			resolved, _, _ := rm.ResolveReferences(ctx, r.apiReader, res)
+			// Resolve references before deleting the resource: ReadOne and
+			// Delete can need a field that only a reference fills, such as a
+			// Nodegroup's cluster name. Without it the generated ReadOne
+			// returns NotFound without calling AWS, and deleteResource removes
+			// the finalizer and leaves the AWS resource in place.
+			//
+			// When the references do not resolve (the referenced CR is gone,
+			// not synced as an EKS cluster being upgraded, terminal, or the API
+			// server failed to return it), use the values the last Sync saved.
+			// Without saved values, wait while the referenced CR exists; one
+			// that no longer exists is ignored as before, so that deleting a
+			// namespace does not wait on the order in which its CRs go away.
+			resolved, _, err := rm.ResolveReferences(ctx, r.apiReader, res)
+			if err != nil {
+				saved, ok, serr := r.withSavedReferences(res)
+				if serr != nil {
+					ackrtlog.FromContext(ctx).Info("cannot use the saved resolved references", "error", serr)
+				}
+				switch {
+				case ok && serr == nil:
+					resolved = saved
+				case !apierrors.IsNotFound(err):
+					return ackcondition.WithReferencesResolvedCondition(res, err), err
+				}
+			}
 			return r.deleteResource(ctx, rm, resolved)
 		}
 
@@ -693,6 +715,12 @@ func (r *resourceReconciler) Sync(
 	}
 	if hasReferences {
 		resolved = ackcondition.WithReferencesResolvedCondition(resolved, err)
+	}
+	if err == nil {
+		// Keep what the references resolved to, for the delete path.
+		if err = r.saveResolvedReferences(ctx, rm, desired, resolved, hasReferences); err != nil {
+			return resolved, err
+		}
 	}
 
 	if needAdoption {
