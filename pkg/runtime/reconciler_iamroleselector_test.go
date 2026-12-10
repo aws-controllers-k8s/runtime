@@ -15,6 +15,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -286,7 +287,7 @@ func TestReconcile_IAMRoleSelectorCRDNotInstalled(t *testing.T) {
 }
 
 // If the ownerAccountID is different while using role selectors then there should be
-// a terminal condition on the resource instead of using the resource's own role to reconcile.
+// a recoverable drift condition on the resource instead of using the controller's own role to reconcile.
 func TestReconcile_IAMRoleSelectorNoMatchOwnedByOtherAccount(t *testing.T) {
 	f := newIRSFixture(t, false)
 	f.sync(t)
@@ -295,12 +296,15 @@ func TestReconcile_IAMRoleSelectorNoMatchOwnedByOtherAccount(t *testing.T) {
 
 	_, err := f.r.Reconcile(context.Background(), f.req)
 	require.Error(t, err)
+	// The drift is reported on the resource and the reconcile is retried with
+	// a backoff, so the error is not terminal.
 	var terminal *ackerr.TerminalError
-	require.ErrorAs(t, err, &terminal)
+	require.False(t, errors.As(err, &terminal), "the drift is recoverable, not terminal")
 	assert.Contains(t, err.Error(), "already exists in account "+irsTeamAccount)
 	assert.Contains(t, err.Error(), "is in account "+irsControllerAccount)
 	assert.Empty(t, f.calls, "no resource manager for a resource owned by another account")
 	assert.Empty(t, f.createdIn, "no resource created in the controller's account")
+	f.sw.AssertCalled(t, "Patch", mock.Anything, mock.Anything, mock.Anything)
 }
 
 func TestReconcile_IAMRoleSelectorNoMatchOwnedByControllerAccount(t *testing.T) {
