@@ -732,7 +732,13 @@ func (r *resourceReconciler) Sync(
 		// so Sync returns a copy of resolved with a Recoverable condition that
 		// names the error. The deferred ensureConditions then sets ResourceSynced
 		// and Ready from the same error.
-		if adoptionPolicy == AdoptionPolicy_Adopt || isAdopted {
+		//
+		// A CR with policy adopt-or-create is the exception: its policy asks for
+		// the resource to be created when there is none, also after the one it
+		// adopted is gone. It may have adopted a resource that AWS was still
+		// deleting, after its previous CR was deleted, and would otherwise never
+		// create its own.
+		if adoptionPolicy == AdoptionPolicy_Adopt || (isAdopted && !adoptOrCreate(desired)) {
 			err = ackerr.AdoptedResourceNotFound
 			latest = ackcondition.WithRecoverableCondition(resolved, err)
 			return latest, err
@@ -1858,6 +1864,27 @@ func (r *resourceReconciler) setResourceUnmanaged(
 // failOnResourceUnmanaged ensures that the underlying CR in the supplied
 // AWSResource has a finalizer. If it does not, it will set a Terminal condition
 // and return with an error
+// requeueAfterNotManaged is how long a CR with ACK.Terminal "Resource
+// already exists" waits before its resource is looked up again.
+const requeueAfterNotManaged = time.Minute
+
+// notManaged reports whether res has the ACK.Terminal condition that
+// failOnResourceUnmanaged sets.
+func notManaged(res acktypes.AWSResource) bool {
+	if ackcompare.IsNil(res) {
+		return false
+	}
+	c := ackcondition.Terminal(res)
+	return c != nil && c.Status == corev1.ConditionTrue &&
+		c.Message != nil && *c.Message == ackcondition.NotManagedMessage
+}
+
+// adoptOrCreate reports whether res has adoption policy adopt-or-create.
+func adoptOrCreate(res acktypes.AWSResource) bool {
+	policy, err := GetAdoptionPolicy(res)
+	return err == nil && policy == AdoptionPolicy_AdoptOrCreate
+}
+
 func (r *resourceReconciler) failOnResourceUnmanaged(
 	ctx context.Context,
 	res acktypes.AWSResource,
@@ -1961,6 +1988,14 @@ func (r *resourceReconciler) HandleReconcileError(
 		if patchErr != nil && err == ackerr.Terminal {
 			return ctrlrt.Result{}, patchErr
 		}
+	}
+	if err == ackerr.Terminal && notManaged(latest) {
+		// "Resource already exists" can end without the user doing anything:
+		// the resource may be one that AWS is still deleting, after the CR that
+		// managed it was deleted, as EKS does with a nodegroup for minutes. A
+		// terminal error is not requeued, so look again later instead of only
+		// at the next resync.
+		return ctrlrt.Result{RequeueAfter: requeueAfterNotManaged}, nil
 	}
 	if err == nil || err == ackerr.Terminal {
 		return ctrlrt.Result{}, nil
