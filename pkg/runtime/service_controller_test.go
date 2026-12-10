@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -58,7 +59,7 @@ var (
 func init() {
 	groupVersion := schema.GroupVersion{Group: "bookstore.services.k8s.aws", Version: "v1alpha1"}
 	schemeBuilder := &k8sscheme.Builder{GroupVersion: groupVersion}
-	schemeBuilder.Register(&fakeBook{})
+	schemeBuilder.Register(&fakeBook{}, &fakeLazyBook{})
 
 	_ = schemeBuilder.AddToScheme(scheme)
 	_ = clientgoscheme.AddToScheme(scheme)
@@ -114,6 +115,10 @@ type fakeManager struct {
 	// controller-runtime's process-global unique-name validation so a test can
 	// bind reconcilers for the same GVK as other tests without collisions.
 	skipNameValidation bool
+	// restMapper is returned by GetRESTMapper.
+	restMapper meta.RESTMapper
+	// runnables records everything passed to Add.
+	runnables []ctrlmanager.Runnable
 }
 
 func (m *fakeManager) GetLogger() logr.Logger {
@@ -131,7 +136,10 @@ func (m *fakeManager) GetHTTPClient() *http.Client {
 	return &http.Client{}
 }
 
-func (m *fakeManager) Add(ctrlmanager.Runnable) error                                 { return nil }
+func (m *fakeManager) Add(r ctrlmanager.Runnable) error {
+	m.runnables = append(m.runnables, r)
+	return nil
+}
 func (m *fakeManager) Elected() <-chan struct{}                                       { return nil }
 func (m *fakeManager) SetFields(interface{}) error                                    { return nil }
 func (m *fakeManager) AddMetricsExtraHandler(path string, handler http.Handler) error { return nil }
@@ -144,17 +152,17 @@ func (m *fakeManager) GetConfig() *rest.Config {
 	}
 	return &rest.Config{}
 }
-func (m *fakeManager) GetScheme() *runtime.Scheme                                     { return scheme }
-func (m *fakeManager) GetClient() client.Client                                       { return nil }
-func (m *fakeManager) GetFieldIndexer() client.FieldIndexer                           { return nil }
-func (m *fakeManager) GetCache() cache.Cache                                          { return nil }
-func (m *fakeManager) GetEventRecorderFor(name string) record.EventRecorder           { return nil }
-func (m *fakeManager) GetEventRecorder(name string) events.EventRecorder              { return nil }
-func (m *fakeManager) GetRESTMapper() meta.RESTMapper                                 { return nil }
-func (m *fakeManager) GetAPIReader() client.Reader                                    { return nil }
-func (m *fakeManager) GetWebhookServer() webhook.Server                               { return nil }
-func (m *fakeManager) AddMetricsServerExtraHandler(string, http.Handler) error        { return nil }
-func (m *fakeManager) GetConverterRegistry() conversion.Registry                      { return nil }
+func (m *fakeManager) GetScheme() *runtime.Scheme                              { return scheme }
+func (m *fakeManager) GetClient() client.Client                                { return nil }
+func (m *fakeManager) GetFieldIndexer() client.FieldIndexer                    { return nil }
+func (m *fakeManager) GetCache() cache.Cache                                   { return nil }
+func (m *fakeManager) GetEventRecorderFor(name string) record.EventRecorder    { return nil }
+func (m *fakeManager) GetEventRecorder(name string) events.EventRecorder       { return nil }
+func (m *fakeManager) GetRESTMapper() meta.RESTMapper                          { return m.restMapper }
+func (m *fakeManager) GetAPIReader() client.Reader                             { return nil }
+func (m *fakeManager) GetWebhookServer() webhook.Server                        { return nil }
+func (m *fakeManager) AddMetricsServerExtraHandler(string, http.Handler) error { return nil }
+func (m *fakeManager) GetConverterRegistry() conversion.Registry               { return nil }
 
 func TestServiceController(t *testing.T) {
 	require := require.New(t)
@@ -418,4 +426,115 @@ func TestBindControllerManager_FieldExportReconcilersNotRegisteredWhenCRDMissing
 
 	require.Nil(sc.fieldExportReconciler)
 	require.Empty(sc.resourceFieldExportReconcilers)
+}
+
+type fakeLazyBook struct{ fakeBook }
+
+func (b *fakeLazyBook) DeepCopyObject() runtime.Object { return nil }
+
+type fakeUnregisteredBook struct{ fakeBook }
+
+func (b *fakeUnregisteredBook) DeepCopyObject() runtime.Object { return nil }
+
+type fakeRESTMapper struct {
+	meta.RESTMapper
+	installed func() bool
+}
+
+func (m *fakeRESTMapper) RESTMapping(gk schema.GroupKind, versions ...string) (*meta.RESTMapping, error) {
+	if m.installed() {
+		return &meta.RESTMapping{}, nil
+	}
+	return nil, &meta.NoKindMatchError{GroupKind: gk, SearchedVersions: versions}
+}
+
+func newLazyTestController(t *testing.T, obj client.Object) *serviceController {
+	rd := &mocks.AWSResourceDescriptor{}
+	rd.On("GroupVersionKind").Return(schema.GroupVersionKind{
+		Group:   "bookstore.services.k8s.aws",
+		Version: "v1alpha1",
+		Kind:    "fakeLazyBook",
+	})
+	rd.On("EmptyRuntimeObject").Return(obj)
+
+	rmf := &mocks.AWSResourceManagerFactory{}
+	rmf.On("ResourceDescriptor").Return(rd)
+	rmf.On("RequeueOnSuccessSeconds").Return(0)
+
+	sc := &serviceController{
+		ServiceControllerMetadata: acktypes.ServiceControllerMetadata{
+			ServiceAlias:    "bookstore",
+			ServiceAPIGroup: "bookstore.services.k8s.aws",
+		},
+		rmFactories: map[string]acktypes.AWSResourceManagerFactory{
+			"fakeLazyBook.bookstore.services.k8s.aws": rmf,
+		},
+	}
+	sc.log = ctrlrtzap.New(ctrlrtzap.UseDevMode(true))
+	return sc
+}
+
+func lazyCfg() ackcfg.Config {
+	return ackcfg.Config{LazyBindReconcilers: true, LazyBindRetryInterval: 10 * time.Millisecond}
+}
+
+func TestBindControllerManager_LazyBind_CRDInstalled(t *testing.T) {
+	require := require.New(t)
+	sc := newLazyTestController(t, &fakeLazyBook{})
+	mgr := &fakeManager{
+		skipNameValidation: true,
+		restMapper:         &fakeRESTMapper{installed: func() bool { return true }},
+	}
+
+	require.NoError(sc.BindControllerManager(mgr, lazyCfg()))
+	require.Len(sc.GetReconcilers(), 1)
+}
+
+func TestBindControllerManager_LazyBind_DefersUntilInstalled(t *testing.T) {
+	require := require.New(t)
+	sc := newLazyTestController(t, &fakeLazyBook{})
+	var checks atomic.Int32
+	mgr := &fakeManager{
+		skipNameValidation: true,
+		restMapper:         &fakeRESTMapper{installed: func() bool { return checks.Add(1) > 2 }},
+	}
+
+	require.NoError(sc.BindControllerManager(mgr, lazyCfg()))
+	require.Empty(sc.GetReconcilers())
+	require.Len(mgr.runnables, 1)
+
+	require.NoError(mgr.runnables[0].Start(context.Background()))
+	require.Len(sc.GetReconcilers(), 1)
+	require.Equal(int32(3), checks.Load())
+}
+
+func TestBindControllerManager_LazyBind_StopsOnContextDone(t *testing.T) {
+	require := require.New(t)
+	sc := newLazyTestController(t, &fakeLazyBook{})
+	mgr := &fakeManager{restMapper: &fakeRESTMapper{installed: func() bool { return false }}}
+
+	require.NoError(sc.BindControllerManager(mgr, lazyCfg()))
+	require.Len(mgr.runnables, 1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	require.NoError(mgr.runnables[0].Start(ctx))
+	require.Empty(sc.GetReconcilers())
+}
+
+func TestBindControllerManager_LazyBind_BindFailureReturnsError(t *testing.T) {
+	require := require.New(t)
+	sc := newLazyTestController(t, &fakeUnregisteredBook{})
+	installed := false
+	mgr := &fakeManager{
+		skipNameValidation: true,
+		restMapper:         &fakeRESTMapper{installed: func() bool { return installed }},
+	}
+
+	require.NoError(sc.BindControllerManager(mgr, lazyCfg()))
+	require.Len(mgr.runnables, 1)
+
+	installed = true
+	require.Error(mgr.runnables[0].Start(context.Background()))
+	require.Empty(sc.GetReconcilers())
 }
