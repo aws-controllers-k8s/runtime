@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -26,13 +27,16 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	k8srtschema "k8s.io/apimachinery/pkg/runtime/schema"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	ctrlrtzap "sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	ackv1alpha1 "github.com/aws-controllers-k8s/runtime/apis/core/v1alpha1"
 	ackmocks "github.com/aws-controllers-k8s/runtime/mocks/pkg/types"
 	ackcompare "github.com/aws-controllers-k8s/runtime/pkg/compare"
+	ackrtcache "github.com/aws-controllers-k8s/runtime/pkg/runtime/cache"
 	acktypes "github.com/aws-controllers-k8s/runtime/pkg/types"
 )
 
@@ -217,4 +221,83 @@ func TestReconcileDelete_NamespaceReadError(t *testing.T) {
 	rm.AssertNotCalled(t, "ReadOne", mock.Anything, mock.Anything)
 	rm.AssertNotCalled(t, "Delete", mock.Anything, mock.Anything)
 	rd.AssertNotCalled(t, "MarkUnmanaged", mock.Anything)
+}
+
+// newRunningNamespaceCache starts a namespace cache over the given namespaces
+// and waits for it to sync. Namespaces in ignored are not cached.
+func newRunningNamespaceCache(t *testing.T, ignored []string, namespaces ...*corev1.Namespace) *ackrtcache.NamespaceCache {
+	t.Helper()
+	objs := make([]k8sruntime.Object, 0, len(namespaces))
+	for _, ns := range namespaces {
+		objs = append(objs, ns)
+	}
+	c := ackrtcache.NewNamespaceCache(ctrlrtzap.New(), nil, ignored)
+	stopCh := make(chan struct{})
+	t.Cleanup(func() { close(stopCh) })
+	c.Run(k8sfake.NewSimpleClientset(objs...), stopCh)
+	require.Eventually(t, c.HasSynced, 5*time.Second, 10*time.Millisecond)
+	return c
+}
+
+// TestGetDeletionPolicy_NamespaceCache checks that a namespace cache that knows
+// the namespace is used without reading the API server, and that the API
+// server is read only when the cache does not know the namespace.
+func TestGetDeletionPolicy_NamespaceCache(t *testing.T) {
+	retain := map[string]string{testNSDeletionPolicyKey: string(ackv1alpha1.DeletionPolicyRetain)}
+	noAPIRead := newNamespaceReader(errors.New("the API server must not be read"))
+
+	tests := []struct {
+		name   string
+		cache  func(t *testing.T) *ackrtcache.NamespaceCache
+		reader client.Reader
+		want   ackv1alpha1.DeletionPolicy
+	}{
+		{
+			name: "cached namespace annotation is used without an API read",
+			cache: func(t *testing.T) *ackrtcache.NamespaceCache {
+				return newRunningNamespaceCache(t, nil, namespaceWithAnnotations("default", retain))
+			},
+			reader: noAPIRead,
+			want:   ackv1alpha1.DeletionPolicyRetain,
+		},
+		{
+			name: "cached namespace without annotation falls back to the flag without an API read",
+			cache: func(t *testing.T) *ackrtcache.NamespaceCache {
+				return newRunningNamespaceCache(t, nil, namespaceWithAnnotations("default", nil))
+			},
+			reader: noAPIRead,
+			want:   ackv1alpha1.DeletionPolicyDelete,
+		},
+		{
+			name: "namespace ignored by the cache is read from the API server",
+			cache: func(t *testing.T) *ackrtcache.NamespaceCache {
+				return newRunningNamespaceCache(t, []string{"default"}, namespaceWithAnnotations("default", nil))
+			},
+			reader: newNamespaceReader(nil, namespaceWithAnnotations("default", retain)),
+			want:   ackv1alpha1.DeletionPolicyRetain,
+		},
+		{
+			name: "cache that was not started is not used",
+			cache: func(t *testing.T) *ackrtcache.NamespaceCache {
+				return ackrtcache.NewNamespaceCache(ctrlrtzap.New(), nil, nil)
+			},
+			reader: newNamespaceReader(nil, namespaceWithAnnotations("default", retain)),
+			want:   ackv1alpha1.DeletionPolicyRetain,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res, metaObj := newMockRes()
+			metaObj.SetAnnotations(nil)
+
+			rec, _ := newPreDeleteReconciler(&ackmocks.AWSResourceDescriptor{})
+			rec.sc = newDeletionPolicyServiceController()
+			rec.apiReader = tt.reader
+			rec.deletionPolicyNamespaces = tt.cache(t)
+
+			got, err := rec.getDeletionPolicy(context.Background(), res)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }

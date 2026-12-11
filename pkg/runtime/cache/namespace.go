@@ -221,6 +221,25 @@ func (c *NamespaceCache) GetEndpointURL(namespace string) (string, bool) {
 	return "", false
 }
 
+// LookupDeletionPolicy returns the `{service}.services.k8s.aws/deletion-policy`
+// annotation of a namespace.
+//
+// known is true only when the cache is synced and holds the namespace. In that
+// case an empty policy means the namespace has no such annotation. When known
+// is false the cache cannot tell (not started, not synced yet, or the
+// namespace is ignored or out of the watch scope), and the caller should read
+// the namespace some other way.
+func (c *NamespaceCache) LookupDeletionPolicy(namespace string, service string) (policy string, known bool) {
+	if c == nil || !c.HasSynced() {
+		return "", false
+	}
+	info, ok := c.getNamespaceInfo(namespace)
+	if !ok {
+		return "", false
+	}
+	return info.getDeletionPolicy(service), true
+}
+
 // GetDeletionPolicy returns the deletion policy if it exists
 func (c *NamespaceCache) GetDeletionPolicy(namespace string, service string) (string, bool) {
 	info, ok := c.getNamespaceInfo(namespace)

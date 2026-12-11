@@ -96,6 +96,11 @@ type reconciler struct {
 	carmCache ackrtcache.Caches
 	irsCache  *iamroleselector.Cache
 	metrics   *ackmetrics.Metrics
+	// deletionPolicyNamespaces is the running namespace cache used to read
+	// the namespace deletion-policy annotation, or nil if none can run. It
+	// is separate from carmCache because the CARM namespace annotations
+	// (owner account, region, endpoint URL) must stay gated on CARM.
+	deletionPolicyNamespaces *ackrtcache.NamespaceCache
 }
 
 // resourceReconciler is responsible for reconciling the state of a SINGLE KIND of
@@ -2126,18 +2131,19 @@ func (r *resourceReconciler) getRegion(
 //   - The resource's Namespace's `{service}.services.k8s.aws/deletion-policy` annotation, if present
 //   - The controller's `--deletion-policy` CLI flag
 //
-// The Namespace is read directly from the API server rather than from the
-// CARM or IAMRoleSelector namespace caches, because those caches only run
-// when their feature is enabled, and the namespace deletion policy must be
-// honoured regardless. This only happens while a resource is being deleted,
-// so the cost is a single GET per delete attempt. Reading a single Namespace
-// only needs `get` on `namespaces` in that namespace, which a namespaced Role
-// can grant.
+// The namespace annotation is read from r.deletionPolicyNamespaces, a running
+// namespace informer cache chosen by the service controller, when that cache
+// knows the namespace. Otherwise (no cache can run, for example with a single
+// --watch-namespace, the cache is not synced yet, or the namespace is ignored
+// by the cache) the Namespace is read directly from the API server. Reading a
+// single Namespace only needs `get` on `namespaces` in that namespace, which a
+// namespaced Role can grant.
 //
 // If the controller is not allowed to read the Namespace, the namespace
 // annotation is ignored (logged) and the `--deletion-policy` flag applies; the
-// same applies if the Namespace no longer exists. Any other error is returned so the delete is retried instead of risking a
-// deletion the namespace annotation would have prevented.
+// same applies if the Namespace no longer exists. Any other error is returned
+// so the delete is retried instead of risking a deletion the namespace
+// annotation would have prevented.
 func (r *resourceReconciler) getDeletionPolicy(
 	ctx context.Context,
 	res acktypes.AWSResource,
@@ -2149,8 +2155,18 @@ func (r *resourceReconciler) getDeletionPolicy(
 		return ackv1alpha1.DeletionPolicy(deletionPolicy), nil
 	}
 
-	// look for default deletion policy in namespace metadata annotations
+	// look for default deletion policy in namespace metadata annotations,
+	// first in the namespace cache
 	nsName := res.MetaObject().GetNamespace()
+	serviceAlias := r.sc.GetMetadata().ServiceAlias
+	if deletionPolicy, known := r.deletionPolicyNamespaces.LookupDeletionPolicy(nsName, serviceAlias); known {
+		if deletionPolicy != "" {
+			return ackv1alpha1.DeletionPolicy(deletionPolicy), nil
+		}
+		return r.cfg.DeletionPolicy, nil
+	}
+
+	// the cache does not know the namespace: read it from the API server
 	ns := &corev1.Namespace{}
 	err := r.apiReader.Get(ctx, client.ObjectKey{Name: nsName}, ns)
 	switch {
@@ -2167,7 +2183,7 @@ func (r *resourceReconciler) getDeletionPolicy(
 	case err != nil:
 		return "", fmt.Errorf("reading namespace %q for its deletion policy: %w", nsName, err)
 	default:
-		key := r.sc.GetMetadata().ServiceAlias + "." + ackv1alpha1.AnnotationDeletionPolicy
+		key := serviceAlias + "." + ackv1alpha1.AnnotationDeletionPolicy
 		if deletionPolicy, ok := ns.GetAnnotations()[key]; ok {
 			return ackv1alpha1.DeletionPolicy(deletionPolicy), nil
 		}
@@ -2274,6 +2290,23 @@ func NewReconcilerWithClient(
 	carmCache ackrtcache.Caches,
 	irsCache *iamroleselector.Cache,
 ) acktypes.AWSResourceReconciler {
+	return newReconcilerWithClient(sc, kc, rmf, log, cfg, metrics, carmCache, irsCache, nil)
+}
+
+// newReconcilerWithClient is NewReconcilerWithClient with the namespace cache
+// used for the namespace deletion-policy annotation. A nil cache makes
+// getDeletionPolicy read the Namespace from the API server.
+func newReconcilerWithClient(
+	sc acktypes.ServiceController,
+	kc client.Client,
+	rmf acktypes.AWSResourceManagerFactory,
+	log logr.Logger,
+	cfg ackcfg.Config,
+	metrics *ackmetrics.Metrics,
+	carmCache ackrtcache.Caches,
+	irsCache *iamroleselector.Cache,
+	deletionPolicyNamespaces *ackrtcache.NamespaceCache,
+) acktypes.AWSResourceReconciler {
 	rtLog := log.WithName("ackrt")
 	resyncPeriod := getResyncPeriod(rmf, cfg)
 	rtLog.V(1).Info("Initiating reconciler",
@@ -2289,6 +2322,8 @@ func NewReconcilerWithClient(
 			metrics:   metrics,
 			carmCache: carmCache,
 			irsCache:  irsCache,
+
+			deletionPolicyNamespaces: deletionPolicyNamespaces,
 		},
 		rmf:          rmf,
 		rd:           rmf.ResourceDescriptor(),
