@@ -15,6 +15,7 @@ package cache
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -72,9 +73,9 @@ type Config struct {
 
 // Caches is used to interact with the different caches
 type Caches struct {
-	// stopCh is a channel use to stop all the
-	// owned caches
-	stopCh chan struct{}
+	// stop is shared by all the copies of Caches, so that Stop on any copy
+	// stops the informers started by Run.
+	stop *stopper
 
 	// Accounts cache
 	Accounts *CARMMap
@@ -93,15 +94,21 @@ func New(log logr.Logger, config Config, features featuregate.FeatureGates) Cach
 		teams = NewCARMMapCache(log)
 	}
 	return Caches{
+		stop:       &stopper{ch: make(chan struct{})},
 		Accounts:   NewCARMMapCache(log),
 		Teams:      teams,
 		Namespaces: NewNamespaceCache(log, config.WatchScope, config.Ignored),
 	}
 }
 
-// Run runs all the owned caches
+// Run runs all the owned caches. Stop stops them, if c was created by New.
 func (c Caches) Run(clientSet kubernetes.Interface) {
-	stopCh := make(chan struct{})
+	var stopCh chan struct{}
+	if c.stop != nil {
+		stopCh = c.stop.ch
+	} else {
+		stopCh = make(chan struct{})
+	}
 	if c.Accounts != nil {
 		c.Accounts.Run(ACKRoleAccountMap, clientSet, stopCh)
 	}
@@ -132,7 +139,16 @@ func (c Caches) WaitForCachesToSync(ctx context.Context) bool {
 }
 
 // Stop closes the stop channel and cause all the SharedInformers
-// by caches to stop running
+// by caches to stop running. It is safe to call more than once.
 func (c Caches) Stop() {
-	close(c.stopCh)
+	if c.stop == nil {
+		return
+	}
+	c.stop.once.Do(func() { close(c.stop.ch) })
+}
+
+// stopper closes ch at most once.
+type stopper struct {
+	once sync.Once
+	ch   chan struct{}
 }

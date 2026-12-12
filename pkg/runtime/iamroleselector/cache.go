@@ -124,63 +124,6 @@ func (c *Cache) Run(client dynamic.Interface, namespaceClient kubernetes.Interfa
 	c.Namespaces.Run(namespaceClient, stopCh)
 }
 
-func (c *Cache) handleAdd(obj interface{}) {
-	u := obj.(*unstructured.Unstructured)
-	selector := &ackv1alpha1.IAMRoleSelector{}
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, selector); err != nil {
-		c.log.Error(err, "failed to convert object", "name", u.GetName())
-		return
-	}
-
-	// Validate before storing
-	if err := validateSelector(selector); err != nil {
-		c.log.Error(err, "invalid IAMRoleSelector, not caching", "name", selector.Name)
-		return
-	}
-
-	c.Lock()
-	c.selectors[selector.Name] = selector
-	c.Unlock()
-
-	c.log.V(1).Info("cached IAMRoleSelector", "name", selector.Name)
-}
-
-func (c *Cache) handleUpdate(_, newObj interface{}) {
-	u := newObj.(*unstructured.Unstructured)
-	selector := &ackv1alpha1.IAMRoleSelector{}
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, selector); err != nil {
-		c.log.Error(err, "failed to convert object", "name", u.GetName())
-		return
-	}
-
-	// Validate before storing
-	if err := validateSelector(selector); err != nil {
-		c.log.Error(err, "invalid IAMRoleSelector, removing from cache", "name", selector.Name)
-		// Remove from cache if it becomes invalid
-		c.Lock()
-		delete(c.selectors, selector.Name)
-		c.Unlock()
-		return
-	}
-
-	c.Lock()
-	c.selectors[selector.Name] = selector
-	c.Unlock()
-
-	c.log.V(1).Info("updated IAMRoleSelector", "name", selector.Name)
-}
-
-func (c *Cache) handleDelete(obj interface{}) {
-	u := obj.(*unstructured.Unstructured)
-	name := u.GetName()
-
-	c.Lock()
-	delete(c.selectors, name)
-	c.Unlock()
-
-	c.log.V(1).Info("removed IAMRoleSelector from cache", "name", name)
-}
-
 // HasSynced returns true once the IAMRoleSelector informer and the namespace
 // informer have both listed their objects at least once, and the cache has
 // stored them. Matches needs both: the selectors, and the labels of the
@@ -197,6 +140,30 @@ func (c *Cache) HasSynced() bool {
 // returns whether the cache has synced.
 func (c *Cache) WaitForCacheSync(ctx context.Context) bool {
 	return cache.WaitForCacheSync(ctx.Done(), c.HasSynced)
+}
+
+// Matches returns a list of IAMRoleSelectors that match the given resource. This function
+// should only be called after the cache has been started and synced.
+func (c *Cache) Matches(resource runtime.Object) ([]*ackv1alpha1.IAMRoleSelector, error) {
+	// Extract metadata from the resource
+	metaObj, err := meta.Accessor(resource)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get metadata from resource: %w", err)
+	}
+
+	namespaceName := metaObj.GetNamespace()
+	namespaceLabels := c.Namespaces.GetLabels(namespaceName)
+	resourceLabels := metaObj.GetLabels()
+	// Get GVK - should be set on ACK resources
+	gvk := resource.GetObjectKind().GroupVersionKind()
+	if gvk.Empty() {
+		// maybe panic?
+		panic("GVK not set on resource")
+	}
+
+	// TODO: get namespace labels from a namespace lister/cache
+	// For now, pass empty namespace labels
+	return c.GetMatchingSelectors(namespaceName, namespaceLabels, gvk, resourceLabels)
 }
 
 // GetMatchingSelectors returns the list of IAMRoleSelectors that match the given context
@@ -255,28 +222,83 @@ func (c *Cache) ListSelectors() []*ackv1alpha1.IAMRoleSelector {
 	return selectors
 }
 
-// Matches returns a list of IAMRoleSelectors that match the given resource. This function
-// should only be called after the cache has been started and synced.
-func (c *Cache) Matches(resource runtime.Object) ([]*ackv1alpha1.IAMRoleSelector, error) {
-	// Extract metadata from the resource
-	metaObj, err := meta.Accessor(resource)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get metadata from resource: %w", err)
+// unstructuredObject returns obj if it is unstructured, unwrapping the tombstone
+// of a delete event the informer missed, and logs it otherwise.
+func (c *Cache) unstructuredObject(obj interface{}) (*unstructured.Unstructured, bool) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+	u, ok := obj.(*unstructured.Unstructured)
+	if !ok {
+		c.log.Info("ignoring event for an object that is not unstructured", "type", fmt.Sprintf("%T", obj))
+	}
+	return u, ok
+}
+
+func (c *Cache) handleAdd(obj interface{}) {
+	u, ok := c.unstructuredObject(obj)
+	if !ok {
+		return
+	}
+	selector := &ackv1alpha1.IAMRoleSelector{}
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, selector); err != nil {
+		c.log.Error(err, "failed to convert object", "name", u.GetName())
+		return
 	}
 
-	namespaceName := metaObj.GetNamespace()
-	namespaceLabels := c.Namespaces.GetLabels(namespaceName)
-	resourceLabels := metaObj.GetLabels()
-	// Get GVK - should be set on ACK resources
-	gvk := resource.GetObjectKind().GroupVersionKind()
-	if gvk.Empty() {
-		// maybe panic?
-		panic("GVK not set on resource")
+	// Validate before storing
+	if err := validateSelector(selector); err != nil {
+		c.log.Error(err, "invalid IAMRoleSelector, not caching", "name", selector.Name)
+		return
 	}
 
-	// TODO: get namespace labels from a namespace lister/cache
-	// For now, pass empty namespace labels
-	return c.GetMatchingSelectors(namespaceName, namespaceLabels, gvk, resourceLabels)
+	c.Lock()
+	c.selectors[selector.Name] = selector
+	c.Unlock()
+
+	c.log.V(1).Info("cached IAMRoleSelector", "name", selector.Name)
+}
+
+func (c *Cache) handleUpdate(_, newObj interface{}) {
+	u, ok := c.unstructuredObject(newObj)
+	if !ok {
+		return
+	}
+	selector := &ackv1alpha1.IAMRoleSelector{}
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, selector); err != nil {
+		c.log.Error(err, "failed to convert object", "name", u.GetName())
+		return
+	}
+
+	// Validate before storing
+	if err := validateSelector(selector); err != nil {
+		c.log.Error(err, "invalid IAMRoleSelector, removing from cache", "name", selector.Name)
+		// Remove from cache if it becomes invalid
+		c.Lock()
+		delete(c.selectors, selector.Name)
+		c.Unlock()
+		return
+	}
+
+	c.Lock()
+	c.selectors[selector.Name] = selector
+	c.Unlock()
+
+	c.log.V(1).Info("updated IAMRoleSelector", "name", selector.Name)
+}
+
+func (c *Cache) handleDelete(obj interface{}) {
+	u, ok := c.unstructuredObject(obj)
+	if !ok {
+		return
+	}
+	name := u.GetName()
+
+	c.Lock()
+	delete(c.selectors, name)
+	c.Unlock()
+
+	c.log.V(1).Info("removed IAMRoleSelector from cache", "name", name)
 }
 
 // isServed reports whether the API server serves the resource gvr.

@@ -33,6 +33,7 @@ import (
 	"k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	k8scache "k8s.io/client-go/tools/cache"
 
 	ackv1alpha1 "github.com/aws-controllers-k8s/runtime/apis/core/v1alpha1"
 )
@@ -475,4 +476,37 @@ func serveIAMRoleSelectors(c *k8sfake.Clientset) {
 		GroupVersion: testGVR.GroupVersion().String(),
 		APIResources: []metav1.APIResource{{Name: testGVR.Resource, Kind: "IAMRoleSelector"}},
 	})
+}
+
+func TestCache_HandleDelete(t *testing.T) {
+	newSelector := func(name string) *unstructured.Unstructured {
+		return createSelector(name, ackv1alpha1.IAMRoleSelector{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec:       ackv1alpha1.IAMRoleSelectorSpec{ARN: "arn:aws:iam::123456789012:role/r"},
+		})
+	}
+	tests := []struct {
+		name       string
+		deleted    interface{}
+		wantCached bool
+	}{
+		{"selector deleted", newSelector("s"), false},
+		{"selector tombstone", k8scache.DeletedFinalStateUnknown{Key: "s", Obj: newSelector("s")}, false},
+		{"other selector tombstone", k8scache.DeletedFinalStateUnknown{Key: "o", Obj: newSelector("o")}, true},
+		{"tombstone of unexpected type", k8scache.DeletedFinalStateUnknown{Key: "s", Obj: "s"}, true},
+		{"unexpected type", 42, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := NewCache(zapr.NewLogger(zap.NewNop()))
+			c.handleAdd(newSelector("s"))
+			_, ok := c.GetSelector("s")
+			require.True(t, ok)
+
+			require.NotPanics(t, func() { c.handleDelete(tt.deleted) })
+
+			_, ok = c.GetSelector("s")
+			require.Equal(t, tt.wantCached, ok)
+		})
+	}
 }

@@ -15,13 +15,18 @@ package runtime
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
+	"math/big"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	jq "github.com/itchyny/gojq"
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	runtime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -44,6 +49,20 @@ import (
 
 const (
 	fieldExportFinalizerString = "finalizers.services.k8s.aws/FieldExport"
+
+	fieldExportReasonSourceNotFound  = "SourceNotFound"
+	fieldExportReasonSourceNotSynced = "SourceNotSynced"
+	fieldExportReasonExportFailed    = "ExportFailed"
+)
+
+var (
+	// fieldExportQueryTimeout bounds a single jq evaluation; a var so tests can shorten it.
+	fieldExportQueryTimeout = 3 * time.Second
+
+	errFieldExportUnsupportedType = fmt.Errorf(
+		"path resolves to an unsupported type; only string, number and boolean values can be exported")
+	errNoResourceManagerFactories = fmt.Errorf(
+		"service controller has no resource manager factories; cannot reconcile FieldExport")
 )
 
 // Localise the global to make it easier to mock
@@ -56,6 +75,43 @@ var (
 // It implements the upstream controller-runtime `Reconciler` interface.
 type fieldExportReconciler struct {
 	reconciler
+}
+
+// NewFieldExportReconcilerForFieldExport returns a new FieldExportReconciler object
+func NewFieldExportReconcilerForFieldExport(
+	sc acktypes.ServiceController,
+	log logr.Logger,
+	cfg ackcfg.Config,
+	metrics *ackmetrics.Metrics,
+	cache ackrtcache.Caches,
+) acktypes.FieldExportReconciler {
+	return NewFieldExportReconcilerWithClient(sc, log, cfg, metrics, cache, nil, nil)
+}
+
+// NewFieldExportReconcilerWithClient returns a new FieldExportReconciler object with
+// specified k8s client and Reader. Currently this function is used for testing
+// purpose only because "FieldExportReconciler" struct is not available outside
+// 'runtime' package for dependency injection.
+func NewFieldExportReconcilerWithClient(
+	sc acktypes.ServiceController,
+	log logr.Logger,
+	cfg ackcfg.Config,
+	metrics *ackmetrics.Metrics,
+	cache ackrtcache.Caches,
+	kc client.Client,
+	apiReader client.Reader,
+) acktypes.FieldExportReconciler {
+	return &fieldExportReconciler{
+		reconciler: reconciler{
+			sc:        sc,
+			log:       log.WithName("field-export-reconciler"),
+			cfg:       cfg,
+			metrics:   metrics,
+			carmCache: cache,
+			kc:        kc,
+			apiReader: apiReader,
+		},
+	}
 }
 
 // BindControllerManager sets up the FieldExportReconciler with an instance of
@@ -79,59 +135,6 @@ func (r *fieldExportReconciler) BindControllerManager(mgr ctrlrt.Manager) error 
 // a `FieldExport` CRUD request
 func (r *fieldExportReconciler) Reconcile(ctx context.Context, req ctrlrt.Request) (ctrlrt.Result, error) {
 	return r.handleReconcileError(r.reconcileFieldExport(ctx, req))
-}
-
-// reconcileFieldExport handles updates to `FieldExport` resources
-func (r *fieldExportReconciler) reconcileFieldExport(ctx context.Context, req ctrlrt.Request) error {
-	feObject, err := r.getFieldExport(ctx, req)
-	if err != nil {
-		return client.IgnoreNotFound(err)
-	}
-
-	sourceGK := feObject.Spec.From.Resource.GroupKind
-	sourceName := types.NamespacedName{
-		Name: *feObject.Spec.From.Resource.Name,
-		// We only support pulling from resources in
-		// the same namespace
-		Namespace: req.Namespace,
-	}
-
-	if feObject.DeletionTimestamp != nil {
-		return r.cleanup(ctx, feObject)
-	}
-
-	// Check if the target API group matches with the controller
-	var controllerRMF acktypes.AWSResourceManagerFactory
-	for _, v := range r.sc.GetResourceManagerFactories() {
-		controllerRMF = v
-		break
-	}
-	if sourceGK.Group != controllerRMF.ResourceDescriptor().GroupVersionKind().Group {
-		ackrtlog.DebugFieldExport(r.log, feObject, "target resource API group is not of this service. no-op")
-		return nil
-	}
-
-	if err := r.markManaged(ctx, feObject); err != nil {
-		return err
-	}
-
-	// Look up the rmf for the given target resource GVK
-	rmf, ok := (r.sc.GetResourceManagerFactories())[sourceGK.String()]
-	if !ok {
-		return ackerr.ResourceManagerFactoryNotFound
-	}
-
-	sourceObject, err := r.getSourceResource(ctx, rmf.ResourceDescriptor(), sourceName)
-	if err != nil {
-		if client.IgnoreNotFound(err) != nil {
-			return requeue.None(err)
-		}
-		return nil
-	}
-
-	// Attempt an initial export
-	_, err = r.Sync(ctx, sourceObject, *feObject)
-	return err
 }
 
 // Sync will attempt to take the exported field value from the source ACK
@@ -159,11 +162,12 @@ func (r *fieldExportReconciler) Sync(
 		return desired, r.onError(ctx, &desired, ackerr.NewTerminalError(nsErr))
 	}
 	// Get the field from the resource
-	value, err := r.getSourcePathFromResource(from, *desired.Spec.From.Path)
+	value, err := r.getSourcePathFromResource(ctx, from, *desired.Spec.From.Path)
 	if err != nil {
 		return desired, r.onError(ctx, &desired, err)
 	} else if value == nil {
-		return desired, r.onError(ctx, &desired, requeue.None(ackerr.FieldExportPathDoesNotExist))
+		return desired, r.onError(ctx, &desired, requeue.NeededAfter(
+			ackerr.FieldExportPathDoesNotExist, requeue.DefaultRequeueAfterDuration))
 	}
 
 	switch desired.Spec.To.Kind {
@@ -180,6 +184,120 @@ func (r *fieldExportReconciler) Sync(
 	// Don't attempt to patch conditions again, directly return result of
 	// 'r.onSuccess'
 	return desired, r.onSuccess(ctx, &desired)
+}
+
+func (r *fieldExportReconciler) GetFieldExportsForResource(
+	ctx context.Context,
+	gk schema.GroupKind,
+	nsn types.NamespacedName,
+) ([]ackv1alpha1.FieldExport, error) {
+	listed := &ackv1alpha1.FieldExportList{}
+	opts := []client.ListOption{
+		client.InNamespace(nsn.Namespace),
+	}
+	if err := r.apiReader.List(ctx, listed, opts...); err != nil {
+		return []ackv1alpha1.FieldExport{}, err
+	}
+
+	exports := []ackv1alpha1.FieldExport{}
+	for _, export := range listed.Items {
+		// Ensure we are working with managed exports
+		if !k8sctrlutil.ContainsFinalizer(&export, fieldExportFinalizerString) {
+			continue
+		}
+
+		// Check the reference matches our source resource
+		if !strings.EqualFold(export.Spec.From.Resource.Group, gk.Group) ||
+			!strings.EqualFold(export.Spec.From.Resource.Kind, gk.Kind) ||
+			!strings.EqualFold(*export.Spec.From.Resource.Name, nsn.Name) {
+			continue
+		}
+
+		exports = append(exports, export)
+	}
+
+	return exports, nil
+}
+
+// reconcileFieldExport handles updates to `FieldExport` resources
+func (r *fieldExportReconciler) reconcileFieldExport(ctx context.Context, req ctrlrt.Request) error {
+	feObject, err := r.getFieldExport(ctx, req)
+	if err != nil {
+		return client.IgnoreNotFound(err)
+	}
+
+	sourceGK := feObject.Spec.From.Resource.GroupKind
+	sourceName := types.NamespacedName{
+		Name: *feObject.Spec.From.Resource.Name,
+		// We only support pulling from resources in
+		// the same namespace
+		Namespace: req.Namespace,
+	}
+
+	if feObject.DeletionTimestamp != nil {
+		return r.cleanup(ctx, feObject)
+	}
+
+	// Check if the target API group matches with the controller
+	var controllerRMF acktypes.AWSResourceManagerFactory
+	for _, v := range r.sc.GetResourceManagerFactories() {
+		controllerRMF = v
+		break
+	}
+	if ackcompare.IsNil(controllerRMF) {
+		return errNoResourceManagerFactories
+	}
+	if sourceGK.Group != controllerRMF.ResourceDescriptor().GroupVersionKind().Group {
+		ackrtlog.DebugFieldExport(r.log, feObject, "target resource API group is not of this service. no-op")
+		return nil
+	}
+
+	if err := r.markManaged(ctx, feObject); err != nil {
+		return err
+	}
+
+	// Look up the rmf for the given target resource GVK
+	rmf, ok := (r.sc.GetResourceManagerFactories())[sourceGK.String()]
+	if !ok {
+		return ackerr.ResourceManagerFactoryNotFound
+	}
+
+	sourceObject, err := r.getSourceResource(ctx, rmf.ResourceDescriptor(), sourceName)
+	if err != nil {
+		r.onSourceUnavailable(ctx, feObject, sourceGK.Kind, sourceName, err)
+		if client.IgnoreNotFound(err) != nil {
+			return requeue.None(err)
+		}
+		return nil
+	}
+
+	// Attempt an initial export
+	_, err = r.Sync(ctx, sourceObject, *feObject)
+	return err
+}
+
+// onSourceUnavailable records why the FieldExport's source cannot be exported.
+func (r *fieldExportReconciler) onSourceUnavailable(
+	ctx context.Context,
+	res *ackv1alpha1.FieldExport,
+	kind string,
+	name types.NamespacedName,
+	err error,
+) {
+	base := res.DeepCopy()
+	r.resetConditions(ctx, res)
+	reason := fieldExportReasonExportFailed
+	msg := err.Error()
+	switch {
+	case apierrors.IsNotFound(err):
+		reason = fieldExportReasonSourceNotFound
+		msg = fmt.Sprintf("source %s %s not found", kind, name)
+	case stderrors.Is(err, ackerr.FieldExportResourceNotSynced):
+		reason = fieldExportReasonSourceNotSynced
+		msg = fmt.Sprintf("source %s %s is not synced yet", kind, name)
+	}
+	setFieldExportReady(res, corev1.ConditionFalse, reason, msg)
+	_ = r.patchResourceStatus(ctx, res, base)
 }
 
 // validateFieldExportNamespace checks whether the field export target namespace
@@ -271,9 +389,10 @@ func (r *fieldExportReconciler) getSourceResource(
 // getSourcePathFromResource returns the value from the resource as referenced
 // by the given path. This method currently only supports a single field, and
 // will return the first one it finds if multiple are selected. This method only
-// supports primitives of type `int`, `bool` and `string`. Returns value as a
-// string or `nil` if the value could not be found or converted to a string.
+// supports strings, numbers and booleans. Returns value as a string or `nil`
+// if the value could not be found.
 func (r *fieldExportReconciler) getSourcePathFromResource(
+	ctx context.Context,
 	from acktypes.AWSResource,
 	path string,
 ) (*string, error) {
@@ -287,7 +406,9 @@ func (r *fieldExportReconciler) getSourcePathFromResource(
 		return nil, ackerr.FieldExportInvalidPath
 	}
 
-	iter := query.Run(obj)
+	qctx, cancel := context.WithTimeout(ctx, fieldExportQueryTimeout)
+	defer cancel()
+	iter := query.RunWithContext(qctx, obj)
 
 	// Currently we only support exporting a single selection
 	result, ok := iter.Next()
@@ -297,29 +418,34 @@ func (r *fieldExportReconciler) getSourcePathFromResource(
 
 	// Handle query errors
 	if err, ok := result.(error); ok {
-		if err != nil {
-			return nil, ackerr.FieldExportQueryFailed
+		if stderrors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return nil, ackerr.NewTerminalError(fmt.Errorf(
+				"path query did not finish within %s", fieldExportQueryTimeout))
 		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, ackerr.FieldExportQueryFailed
 	}
 
-	// If it's already a string
 	var stringResult string
-	stringResult, ok = result.(string)
-	if ok {
-		return &stringResult, nil
+	switch v := result.(type) {
+	case nil:
+		return nil, nil
+	case string:
+		stringResult = v
+	case bool:
+		stringResult = strconv.FormatBool(v)
+	case int:
+		stringResult = strconv.Itoa(v)
+	case float64:
+		stringResult = strconv.FormatFloat(v, 'f', -1, 64)
+	case *big.Int:
+		stringResult = v.String()
+	default:
+		return nil, ackerr.NewTerminalError(errFieldExportUnsupportedType)
 	}
-	boolResult, ok := result.(bool)
-	if ok {
-		stringResult = fmt.Sprintf("%t", boolResult)
-		return &stringResult, nil
-	}
-	intResult, ok := result.(int)
-	if ok {
-		stringResult = fmt.Sprintf("%d", intResult)
-		return &stringResult, nil
-	}
-
-	return nil, nil
+	return &stringResult, nil
 }
 
 // writeToConfigMap will patch an existing config map to add an exported field
@@ -410,38 +536,6 @@ func (r *fieldExportReconciler) writeToSecret(
 	return nil
 }
 
-func (r *fieldExportReconciler) GetFieldExportsForResource(
-	ctx context.Context,
-	gk schema.GroupKind,
-	nsn types.NamespacedName,
-) ([]ackv1alpha1.FieldExport, error) {
-	listed := &ackv1alpha1.FieldExportList{}
-	opts := []client.ListOption{
-		client.InNamespace(nsn.Namespace),
-	}
-	if err := r.apiReader.List(ctx, listed, opts...); err != nil {
-		return []ackv1alpha1.FieldExport{}, err
-	}
-
-	exports := []ackv1alpha1.FieldExport{}
-	for _, export := range listed.Items {
-		// Ensure we are working with managed exports
-		if !k8sctrlutil.ContainsFinalizer(&export, fieldExportFinalizerString) {
-			continue
-		}
-
-		// Check the reference matches our source resource
-		if !strings.EqualFold(export.Spec.From.Resource.Kind, gk.Kind) ||
-			!strings.EqualFold(*export.Spec.From.Resource.Name, nsn.Name) {
-			continue
-		}
-
-		exports = append(exports, export)
-	}
-
-	return exports, nil
-}
-
 // onError will patch the FieldExport with the given error and return the
 // same error back
 func (r *fieldExportReconciler) onError(
@@ -454,15 +548,17 @@ func (r *fieldExportReconciler) onError(
 	} else {
 		r.patchRecoverableCondition(ctx, res, err)
 	}
+	setFieldExportReady(res, corev1.ConditionFalse, fieldExportReasonExportFailed, err.Error())
 	return err
 }
 
-// onSuccess will patch the FieldExport with a synced condition and
+// onSuccess will patch the FieldExport with a ready condition and
 // return any errors that occurred while patching
 func (r *fieldExportReconciler) onSuccess(
 	ctx context.Context,
 	res *ackv1alpha1.FieldExport,
 ) error {
+	setFieldExportReady(res, corev1.ConditionTrue, "", "")
 	return nil
 }
 
@@ -654,21 +750,55 @@ func (r *fieldExportReconciler) handleReconcileError(err error) (ctrlrt.Result, 
 	return ctrlrt.Result{}, err
 }
 
-// isTerminalError returns true if err is a TerminalError, held by value like
-// the FieldExport errors in pkg/errors, or by pointer like the ones
-// ackerr.NewTerminalError returns.
-func isTerminalError(err error) bool {
-	var value ackerr.TerminalError
-	var pointer *ackerr.TerminalError
-	return errors.As(err, &value) || errors.As(err, &pointer)
-}
-
 // fieldExportResourceReconciler is responsible for reconciling the state of any
 // changes to an ACK resource, whose changes may need to be reflected in a field
 // export. It implements the upstream controller-runtime `Reconciler` interface.
 type fieldExportResourceReconciler struct {
 	fieldExportReconciler
 	rd acktypes.AWSResourceDescriptor
+}
+
+// NewFieldExportReconcilerForAWSResource returns a new FieldExportReconciler object
+func NewFieldExportReconcilerForAWSResource(
+	sc acktypes.ServiceController,
+	log logr.Logger,
+	cfg ackcfg.Config,
+	metrics *ackmetrics.Metrics,
+	cache ackrtcache.Caches,
+	rd acktypes.AWSResourceDescriptor,
+) acktypes.FieldExportReconciler {
+	return NewFieldExportResourceReconcilerWithClient(sc, log, cfg, metrics, cache, nil, nil, rd)
+}
+
+// NewFieldExportResourceReconcilerWithClient returns a new
+// FieldExportReconciler object with specified k8s client and Reader. Currently
+// this function is used for testing purpose only because
+// "FieldExportReconciler" struct is not available outside 'runtime' package for
+// dependency injection.
+func NewFieldExportResourceReconcilerWithClient(
+	sc acktypes.ServiceController,
+	log logr.Logger,
+	cfg ackcfg.Config,
+	metrics *ackmetrics.Metrics,
+	cache ackrtcache.Caches,
+	kc client.Client,
+	apiReader client.Reader,
+	rd acktypes.AWSResourceDescriptor,
+) acktypes.FieldExportReconciler {
+	return &fieldExportResourceReconciler{
+		fieldExportReconciler: fieldExportReconciler{
+			reconciler: reconciler{
+				sc:        sc,
+				log:       log.WithName("field-export-reconciler"),
+				cfg:       cfg,
+				metrics:   metrics,
+				carmCache: cache,
+				kc:        kc,
+				apiReader: apiReader,
+			},
+		},
+		rd: rd,
+	}
 }
 
 // BindControllerManager sets up the FieldExportReconciler with an instance of
@@ -725,92 +855,54 @@ func (r *fieldExportResourceReconciler) reconcileSourceResource(ctx context.Cont
 		return err
 	}
 
-	// Iterate through each export and sync it
+	// Sync every export so one failing export does not block its siblings;
+	// terminal errors are already recorded on the export's own conditions.
+	var errs []error
 	for _, export := range exports {
-		if _, err = r.Sync(ctx, res, export); err != nil {
-			return err
+		if export.DeletionTimestamp != nil {
+			continue
+		}
+		if _, err := r.Sync(ctx, res, export); err != nil && !isTerminalError(err) {
+			errs = append(errs, err)
 		}
 	}
 
-	return nil
+	return stderrors.Join(errs...)
 }
 
-// NewFieldExportReconcilerForFieldExport returns a new FieldExportReconciler object
-func NewFieldExportReconcilerForFieldExport(
-	sc acktypes.ServiceController,
-	log logr.Logger,
-	cfg ackcfg.Config,
-	metrics *ackmetrics.Metrics,
-	cache ackrtcache.Caches,
-) acktypes.FieldExportReconciler {
-	return NewFieldExportReconcilerWithClient(sc, log, cfg, metrics, cache, nil, nil)
-}
-
-// NewFieldExportReconcilerForAWSResource returns a new FieldExportReconciler object
-func NewFieldExportReconcilerForAWSResource(
-	sc acktypes.ServiceController,
-	log logr.Logger,
-	cfg ackcfg.Config,
-	metrics *ackmetrics.Metrics,
-	cache ackrtcache.Caches,
-	rd acktypes.AWSResourceDescriptor,
-) acktypes.FieldExportReconciler {
-	return NewFieldExportResourceReconcilerWithClient(sc, log, cfg, metrics, cache, nil, nil, rd)
-}
-
-// NewFieldExportReconcilerWithClient returns a new FieldExportReconciler object with
-// specified k8s client and Reader. Currently this function is used for testing
-// purpose only because "FieldExportReconciler" struct is not available outside
-// 'runtime' package for dependency injection.
-func NewFieldExportReconcilerWithClient(
-	sc acktypes.ServiceController,
-	log logr.Logger,
-	cfg ackcfg.Config,
-	metrics *ackmetrics.Metrics,
-	cache ackrtcache.Caches,
-	kc client.Client,
-	apiReader client.Reader,
-) acktypes.FieldExportReconciler {
-	return &fieldExportReconciler{
-		reconciler: reconciler{
-			sc:        sc,
-			log:       log.WithName("field-export-reconciler"),
-			cfg:       cfg,
-			metrics:   metrics,
-			carmCache: cache,
-			kc:        kc,
-			apiReader: apiReader,
-		},
+// setFieldExportReady sets the field export's Ready condition.
+func setFieldExportReady(
+	res *ackv1alpha1.FieldExport,
+	status corev1.ConditionStatus,
+	reason string,
+	message string,
+) {
+	var ready *ackv1alpha1.Condition
+	for _, condition := range res.Status.Conditions {
+		if condition.Type == ackv1alpha1.ConditionTypeReady {
+			ready = condition
+			break
+		}
+	}
+	if ready == nil {
+		ready = &ackv1alpha1.Condition{Type: ackv1alpha1.ConditionTypeReady}
+		res.Status.Conditions = append(res.Status.Conditions, ready)
+	}
+	ready.Status = status
+	ready.Reason, ready.Message = nil, nil
+	if reason != "" {
+		ready.Reason = &reason
+	}
+	if message != "" {
+		ready.Message = &message
 	}
 }
 
-// NewFieldExportResourceReconcilerWithClient returns a new
-// FieldExportReconciler object with specified k8s client and Reader. Currently
-// this function is used for testing purpose only because
-// "FieldExportReconciler" struct is not available outside 'runtime' package for
-// dependency injection.
-func NewFieldExportResourceReconcilerWithClient(
-	sc acktypes.ServiceController,
-	log logr.Logger,
-	cfg ackcfg.Config,
-	metrics *ackmetrics.Metrics,
-	cache ackrtcache.Caches,
-	kc client.Client,
-	apiReader client.Reader,
-	rd acktypes.AWSResourceDescriptor,
-) acktypes.FieldExportReconciler {
-	return &fieldExportResourceReconciler{
-		fieldExportReconciler: fieldExportReconciler{
-			reconciler: reconciler{
-				sc:        sc,
-				log:       log.WithName("field-export-reconciler"),
-				cfg:       cfg,
-				metrics:   metrics,
-				carmCache: cache,
-				kc:        kc,
-				apiReader: apiReader,
-			},
-		},
-		rd: rd,
-	}
+// isTerminalError returns true if err is a TerminalError, held by value like
+// the FieldExport errors in pkg/errors, or by pointer like the ones
+// ackerr.NewTerminalError returns.
+func isTerminalError(err error) bool {
+	var value ackerr.TerminalError
+	var pointer *ackerr.TerminalError
+	return errors.As(err, &value) || errors.As(err, &pointer)
 }
