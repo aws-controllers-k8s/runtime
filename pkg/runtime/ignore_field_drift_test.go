@@ -47,6 +47,15 @@ import (
 	acktypes "github.com/aws-controllers-k8s/runtime/pkg/types"
 )
 
+// acceptStatusPatches makes kc accept status patches, such as the one
+// createResource sends right after Create, and returns the status writer.
+func acceptStatusPatches(kc *ctrlrtclientmock.Client) *ctrlrtclientmock.SubResourceWriter {
+	statusWriter := &ctrlrtclientmock.SubResourceWriter{}
+	kc.On("Status").Return(statusWriter)
+	statusWriter.On("Patch", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	return statusWriter
+}
+
 // uResource is a minimal AWSResource backed by an *unstructured.Unstructured,
 // used to exercise the ignore-field-drift merge logic without depending
 // on a generated resource type.
@@ -1745,24 +1754,32 @@ func TestIgnoreFieldDrift_MalformedPath_StatusPatchFailureIsRetried(t *testing.T
 	statusWriter.AssertNumberOfCalls(t, "Patch", 1)
 }
 
-// =============================================================================
-// Event filter — nothing requeues a resource with a malformed annotation, so
-// with the gate on, an annotation-only update (same generation) must trigger a
-// reconcile. A status patch or a resync (same generation and annotations) must
-// not.
-// =============================================================================
-func TestEventFilterFor(t *testing.T) {
+// Event filter: an ACK annotation or generation change reconciles; status, resync and non-ACK annotation changes don't.
+func TestEventFilter(t *testing.T) {
 	old := &unstructured.Unstructured{}
 	old.SetGeneration(1)
 	old.SetResourceVersion("1")
 	old.SetAnnotations(map[string]string{
-		ackv1alpha1.AnnotationIgnoreFieldDrift: "spec/bad",
+		ackv1alpha1.AnnotationIgnoreFieldDrift:             "spec/bad",
+		"kubectl.kubernetes.io/last-applied-configuration": "{}",
 	})
 
-	annotationChanged := old.DeepCopy()
-	annotationChanged.SetResourceVersion("2")
-	annotationChanged.SetAnnotations(map[string]string{
-		ackv1alpha1.AnnotationIgnoreFieldDrift: "spec.description",
+	ackAnnotationChanged := old.DeepCopy()
+	ackAnnotationChanged.SetResourceVersion("2")
+	ackAnnotationChanged.SetAnnotations(map[string]string{
+		ackv1alpha1.AnnotationIgnoreFieldDrift:             "spec.description",
+		"kubectl.kubernetes.io/last-applied-configuration": "{}",
+	})
+	ackAnnotationRemoved := old.DeepCopy()
+	ackAnnotationRemoved.SetResourceVersion("2")
+	ackAnnotationRemoved.SetAnnotations(map[string]string{
+		"kubectl.kubernetes.io/last-applied-configuration": "{}",
+	})
+	otherAnnotationChanged := old.DeepCopy()
+	otherAnnotationChanged.SetResourceVersion("2")
+	otherAnnotationChanged.SetAnnotations(map[string]string{
+		ackv1alpha1.AnnotationIgnoreFieldDrift:             "spec/bad",
+		"kubectl.kubernetes.io/last-applied-configuration": `{"a":1}`,
 	})
 	generationChanged := old.DeepCopy()
 	generationChanged.SetResourceVersion("2")
@@ -1772,25 +1789,18 @@ func TestEventFilterFor(t *testing.T) {
 
 	testCases := []struct {
 		name   string
-		gateOn bool
 		newObj *unstructured.Unstructured
 		want   bool
 	}{
-		{"annotation change, gate on", true, annotationChanged, true},
-		{"annotation change, gate off", false, annotationChanged, false},
-		{"generation change, gate on", true, generationChanged, true},
-		{"generation change, gate off", false, generationChanged, true},
-		{"status change, gate on", true, statusChanged, false},
-		{"status change, gate off", false, statusChanged, false},
+		{"ACK annotation changed", ackAnnotationChanged, true},
+		{"ACK annotation removed", ackAnnotationRemoved, true},
+		{"non-ACK annotation changed", otherAnnotationChanged, false},
+		{"generation changed", generationChanged, true},
+		{"status changed", statusChanged, false},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := ackcfg.Config{
-				FeatureGates: featuregate.FeatureGates{
-					featuregate.IgnoreFieldDrift: {Enabled: tc.gateOn},
-				},
-			}
-			got := eventFilterFor(cfg).Update(event.UpdateEvent{
+			got := eventFilter().Update(event.UpdateEvent{
 				ObjectOld: old,
 				ObjectNew: tc.newObj,
 			})
