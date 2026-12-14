@@ -436,6 +436,13 @@ func (r *resourceReconciler) Reconcile(ctx context.Context, req ctrlrt.Request) 
 		return ctrlrt.Result{}, err
 	}
 
+	if r.cfg.FeatureGates.IsEnabled(featuregate.IAMRoleSelectorSessionTags) {
+		// The resource manager, and so the credentials provider, is shared
+		// by every resource that uses the same role, so the session tags of
+		// this resource go with the context of its AWS requests.
+		ctx = withSessionTags(ctx, iamRoleSelectorSessionTags(selector, req.Namespace, gvk.Group))
+	}
+
 	rlog.WithValues(
 		"account", acctID,
 		"role", roleARN,

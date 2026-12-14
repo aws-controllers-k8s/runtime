@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	ackv1alpha1 "github.com/aws-controllers-k8s/runtime/apis/core/v1alpha1"
+	"github.com/aws-controllers-k8s/runtime/pkg/featuregate"
 )
 
 const appName = "aws-controllers-k8s"
@@ -96,8 +97,12 @@ func (c *serviceController) NewAWSConfig(
 
 	if roleARN != "" {
 		client := sts.NewFromConfig(awsCfg)
-		creds := stscreds.NewAssumeRoleProvider(client, string(roleARN))
-		awsCfg.Credentials = aws.NewCredentialsCache(creds)
+		if c.cfg.FeatureGates.IsEnabled(featuregate.IAMRoleSelectorSessionTags) {
+			awsCfg.Credentials = newSessionTaggedRoleProvider(client, string(roleARN))
+		} else {
+			creds := stscreds.NewAssumeRoleProvider(client, string(roleARN))
+			awsCfg.Credentials = aws.NewCredentialsCache(creds)
+		}
 	}
 	return awsCfg, nil
 }

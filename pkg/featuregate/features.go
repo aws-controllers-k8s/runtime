@@ -37,6 +37,13 @@ const (
 	// IAMRoleSelector is a feature gate for enabling the IAMRoleSelector feature and reconciler.
 	IAMRoleSelector = "IAMRoleSelector"
 
+	// IAMRoleSelectorSessionTags is a feature gate for tagging the session of
+	// a role selected by an IAMRoleSelector with the namespace and API group
+	// of the resource. It requires the IAMRoleSelector feature gate, and the
+	// trust policy of every selected role must allow sts:TagSession, so it is
+	// disabled by default.
+	IAMRoleSelectorSessionTags = "IAMRoleSelectorSessionTags"
+
 	// IgnoreFieldDrift is a feature gate for enabling selective field
 	// reconciliation via the services.k8s.aws/ignore-field-drift annotation. It
 	// alters reconciliation behavior, so it is disabled by default and must be
@@ -47,12 +54,13 @@ const (
 // defaultACKFeatureGates is a map of feature names to Feature structs
 // representing the default feature gates for ACK controllers.
 var defaultACKFeatureGates = FeatureGates{
-	ResourceAdoption:  {Stage: Beta, Enabled: true},
-	ReadOnlyResources: {Stage: Beta, Enabled: true},
-	TeamLevelCARM:     {Stage: Alpha, Enabled: false},
-	ServiceLevelCARM:  {Stage: Alpha, Enabled: false},
-	IAMRoleSelector:   {Stage: Alpha, Enabled: false},
-	IgnoreFieldDrift:  {Stage: Alpha, Enabled: false},
+	ResourceAdoption:           {Stage: Beta, Enabled: true},
+	ReadOnlyResources:          {Stage: Beta, Enabled: true},
+	TeamLevelCARM:              {Stage: Alpha, Enabled: false},
+	ServiceLevelCARM:           {Stage: Alpha, Enabled: false},
+	IAMRoleSelector:            {Stage: Alpha, Enabled: false},
+	IgnoreFieldDrift:           {Stage: Alpha, Enabled: false},
+	IAMRoleSelectorSessionTags: {Stage: Alpha, Enabled: false},
 }
 
 // FeatureStage represents the development stage of a feature.

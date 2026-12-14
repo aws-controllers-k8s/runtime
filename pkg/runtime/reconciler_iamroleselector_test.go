@@ -81,6 +81,7 @@ type irsFixture struct {
 	sw        *ctrlrtclientmock.SubResourceWriter
 	calls     []managerForCall
 	createdIn []string
+	createCtx context.Context
 }
 
 // newIRSFixture builds an irsFixture. crdInstalled says whether the API
@@ -176,8 +177,9 @@ func newIRSFixture(t *testing.T, crdInstalled bool) *irsFixture {
 		rm.On("ResolveReferences", mock.Anything, mock.Anything, mock.Anything).Return(desired, false, nil)
 		rm.On("EnsureTags", mock.Anything, mock.Anything, mock.Anything).Return(nil)
 		rm.On("ReadOne", mock.Anything, mock.Anything).Return(nil, ackerr.NotFound).Once()
-		rm.On("Create", mock.Anything, mock.Anything).Run(func(mock.Arguments) {
+		rm.On("Create", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
 			f.createdIn = append(f.createdIn, string(acct))
+			f.createCtx = args.Get(0).(context.Context)
 			a := acct
 			ownerAccount = &a // the generated manager sets status.ackResourceMetadata.ownerAccountID
 		}).Return(desired, nil)
@@ -283,4 +285,70 @@ func TestReconcile_IAMRoleSelectorCRDNotInstalled(t *testing.T) {
 	require.Len(t, f.calls, 1)
 	assert.Equal(t, managerForCall{irsControllerAccount, "eu-central-1", ""}, f.calls[0])
 	assert.Equal(t, []string{irsControllerAccount}, f.createdIn)
+}
+
+// With the IAMRoleSelectorSessionTags feature gate on, the AWS requests for a
+// resource carry its session tags in their context: its namespace and API
+// group when an IAMRoleSelector selected the role, and no tags otherwise.
+// With the gate off, the context has no session tags.
+func TestReconcile_IAMRoleSelectorSessionTags(t *testing.T) {
+	tests := []struct {
+		name         string
+		gateEnabled  bool
+		crdInstalled bool
+		wantRole     ackv1alpha1.AWSResourceName
+		wantTagsSet  bool
+		wantTags     map[string]string
+	}{
+		{
+			name:         "role selected by an IAMRoleSelector",
+			gateEnabled:  true,
+			crdInstalled: true,
+			wantRole:     irsTeamRoleARN,
+			wantTagsSet:  true,
+			wantTags: map[string]string{
+				"eks:kubernetes-namespace": "team-a",
+				"eks:kubernetes-api-group": "bookstore.services.k8s.aws",
+			},
+		},
+		{
+			name:         "no IAMRoleSelector",
+			gateEnabled:  true,
+			crdInstalled: false,
+			wantRole:     "",
+			wantTagsSet:  true,
+			wantTags:     map[string]string{},
+		},
+		{
+			name:         "feature gate disabled",
+			gateEnabled:  false,
+			crdInstalled: true,
+			wantRole:     irsTeamRoleARN,
+			wantTagsSet:  false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newIRSFixture(t, tt.crdInstalled)
+			f.r.cfg.FeatureGates[featuregate.IAMRoleSelectorSessionTags] = featuregate.Feature{Enabled: tt.gateEnabled}
+			f.sync(t)
+
+			_, err := f.r.Reconcile(context.Background(), f.req)
+			require.NoError(t, err)
+			require.Len(t, f.calls, 1)
+			assert.Equal(t, tt.wantRole, f.calls[0].role)
+
+			require.NotNil(t, f.createCtx, "the resource is created")
+			tags, ok := sessionTagsFromContext(f.createCtx)
+			require.Equal(t, tt.wantTagsSet, ok)
+			if !ok {
+				return
+			}
+			got := map[string]string{}
+			for _, tag := range tags.stsTags() {
+				got[aws.ToString(tag.Key)] = aws.ToString(tag.Value)
+			}
+			assert.Equal(t, tt.wantTags, got)
+		})
+	}
 }
