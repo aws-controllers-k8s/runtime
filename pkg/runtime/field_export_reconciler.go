@@ -431,7 +431,8 @@ func (r *fieldExportReconciler) GetFieldExportsForResource(
 		}
 
 		// Check the reference matches our source resource
-		if !strings.EqualFold(export.Spec.From.Resource.Kind, gk.Kind) ||
+		if !strings.EqualFold(export.Spec.From.Resource.Group, gk.Group) ||
+			!strings.EqualFold(export.Spec.From.Resource.Kind, gk.Kind) ||
 			!strings.EqualFold(*export.Spec.From.Resource.Name, nsn.Name) {
 			continue
 		}
