@@ -228,6 +228,8 @@ func mockFieldExportList() []ackv1alpha1.FieldExport {
 	differentSourceKind.Spec.From.Resource.Kind = "some-other-kind"
 	notFinalized := fieldExportConfigMap(FieldExportNamespace, "export-5")
 	notFinalized.Finalizers = []string{}
+	differentSourceGroup := fieldExportConfigMap(FieldExportNamespace, "export-6")
+	differentSourceGroup.Spec.From.Resource.Group = "library.services.k8s.aws"
 
 	return []ackv1alpha1.FieldExport{
 		*defaultConfigMap,
@@ -235,6 +237,7 @@ func mockFieldExportList() []ackv1alpha1.FieldExport {
 		*differentSourceName,
 		*differentSourceKind,
 		*notFinalized,
+		*differentSourceGroup,
 	}
 }
 
