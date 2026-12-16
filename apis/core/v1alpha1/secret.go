@@ -26,3 +26,21 @@ type SecretKeyReference struct {
 	// Key is the key within the secret
 	Key string `json:"key"`
 }
+
+const (
+	// TLSSecretCertificateKey is the Secret data key for the certificate in a
+	// kubernetes.io/tls Secret.
+	TLSSecretCertificateKey = "tls.crt"
+	// TLSSecretPrivateKeyKey is the Secret data key for the private key in a
+	// kubernetes.io/tls Secret.
+	TLSSecretPrivateKeyKey = "tls.key"
+)
+
+// TLSSecretReference identifies a kubernetes.io/tls Secret without selecting
+// a specific data key. The consumer owns the key convention (tls.crt and
+// tls.key).
+type TLSSecretReference struct {
+	// Empty JSON tag with "inline" attribute is required to properly inline the
+	// field in JSON output due to k8s apimachinery constraints.
+	k8scorev1.SecretReference `json:",inline"`
+}
