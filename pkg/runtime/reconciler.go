@@ -756,9 +756,12 @@ func (r *resourceReconciler) Sync(
 		// references included -- is expected to be replaced rather than preserved.
 		// Restoring a *Ref would make that one field an exception to the rule.
 		rm.FilterSystemTags(latest, r.cfg.ResourceTagKeys)
-		if err = r.setResourceManagedAndAdopted(ctx, rm, desired, latest); err != nil {
-			return latest, err
+		if !r.rd.IsManaged(latest) {
+			if err = r.markAdoptedAfterStatusPatch(ctx, desired, latest); err != nil {
+				return latest, err
+			}
 		}
+		// Commit the imported spec and ownership markers in the same Kubernetes patch.
 		latest, err = r.patchResourceMetadataAndSpec(ctx, rm, desired, latest)
 		if err != nil {
 			return latest, err
@@ -1816,18 +1819,29 @@ func (r *resourceReconciler) setResourceManagedAndAdopted(
 		exit(err)
 	}()
 
-	if err = r.patchResourceStatus(ctx, desired, res); err != nil {
+	orig := res.DeepCopy().RuntimeObject()
+	if err = r.markAdoptedAfterStatusPatch(ctx, desired, res); err != nil {
 		return err
 	}
-
-	orig := res.DeepCopy().RuntimeObject()
-	r.rd.MarkManaged(res)
-	r.rd.MarkAdopted(res)
 	res, err = r.patchResourceMetadataAndSpec(ctx, rm, r.rd.ResourceFromRuntimeObject(orig), res)
 	if err != nil {
 		return err
 	}
 	rlog.Debug("marked resource as managed and adopted")
+	return nil
+}
+
+// markAdoptedAfterStatusPatch sets the ownership markers in memory. The caller
+// commits them with the spec appropriate to its adoption policy.
+func (r *resourceReconciler) markAdoptedAfterStatusPatch(
+	ctx context.Context,
+	desired, observed acktypes.AWSResource,
+) error {
+	if err := r.patchResourceStatus(ctx, desired, observed); err != nil {
+		return err
+	}
+	r.rd.MarkManaged(observed)
+	r.rd.MarkAdopted(observed)
 	return nil
 }
 
