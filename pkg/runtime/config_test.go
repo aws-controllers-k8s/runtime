@@ -15,10 +15,13 @@ package runtime
 
 import (
 	"context"
+	"encoding/pem"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -364,4 +367,66 @@ func TestNewAWSConfig_HTTPClientTimeout_Zero(t *testing.T) {
 	require.NotNil(resp)
 	_ = resp.Body.Close()
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
+}
+
+// TestNewAWSConfig_WithAWSCABundle verifies that when AWS_CA_BUNDLE is set,
+// NewAWSConfig still succeeds, the SDK applies the custom CA to the returned
+// HTTPClient, and the ACK User-Agent is still added to outgoing requests.
+// Regression test for community#2915.
+func TestNewAWSConfig_WithAWSCABundle(t *testing.T) {
+	require := require.New(t)
+
+	// TLS server whose handler reports the User-Agent it received.
+	userAgents := make(chan string, 1)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		userAgents <- r.Header.Get("User-Agent")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	// Write the test server's certificate as a PEM CA bundle.
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	require.NoError(os.WriteFile(caPath, caPEM, 0600))
+
+	tmpDir := t.TempDir()
+	t.Setenv("AWS_CA_BUNDLE", caPath)
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+	t.Setenv("AWS_REGION", "us-west-2")
+	// Point shared config files at non-existent paths so the host's ~/.aws is ignored.
+	t.Setenv("AWS_CONFIG_FILE", filepath.Join(tmpDir, "missing-config"))
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(tmpDir, "missing-credentials"))
+	// Empty values count as unset, so host profile or web identity settings can't leak in.
+	t.Setenv("AWS_PROFILE", "")
+	t.Setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "")
+
+	sc := newTestServiceController(ackcfg.Config{})
+
+	awsCfg, err := sc.NewAWSConfig(
+		context.Background(),
+		ackv1alpha1.AWSRegion("us-west-2"),
+		nil,
+		"",
+		schema.GroupVersionKind{Group: "test", Version: "v1alpha1", Kind: "TestKind"},
+		nil,
+	)
+	require.NoError(err)
+	require.NotNil(awsCfg.HTTPClient)
+
+	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+	require.NoError(err)
+
+	resp, err := awsCfg.HTTPClient.Do(req)
+	require.NoError(err, "request to TLS server should succeed when AWS_CA_BUNDLE trusts its certificate")
+	_ = resp.Body.Close()
+	require.Equal(http.StatusOK, resp.StatusCode)
+
+	select {
+	case ua := <-userAgents:
+		require.True(strings.HasPrefix(ua, "aws-controllers-k8s/test-v0.0.0-test"),
+			"User-Agent should start with the ACK prefix, got: %q", ua)
+	default:
+		require.Fail("handler did not record a request")
+	}
 }
