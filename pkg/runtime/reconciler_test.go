@@ -3359,6 +3359,76 @@ func TestPreDeleteSync_ReadOneError(t *testing.T) {
 	rm.AssertNotCalled(t, "Delete", mock.Anything, mock.Anything)
 }
 
+// TestDelete_UnresolvedReference verifies that a CR being deleted keeps its
+// finalizer while a CR it references exists but cannot be resolved: ReadOne
+// without the referenced field returns NotFound without calling AWS, which
+// would remove the finalizer and leave the AWS resource behind. A referenced
+// CR that no longer exists does not block the delete.
+func TestDelete_UnresolvedReference(t *testing.T) {
+	gone := apierrors.NewNotFound(
+		k8srtschema.GroupResource{Group: "eks.services.k8s.aws", Resource: "clusters"}, "c1")
+	for _, tc := range []struct {
+		name   string
+		err    error
+		blocks bool
+	}{
+		{"referenced CR not synced", ackerr.ResourceReferenceNotSyncedFor("Cluster", "default", "c1"), true},
+		{"referenced CR terminal", ackerr.ResourceReferenceTerminalFor("Cluster", "default", "c1"), true},
+		{"API server error", errors.New("etcdserver: request timed out"), true},
+		{"referenced CR gone", gone, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require := require.New(t)
+
+			rd := &ackmocks.AWSResourceDescriptor{}
+			rd.On("GroupVersionKind").Return(k8srtschema.GroupVersionKind{
+				Group: "bookstore.services.k8s.aws", Kind: "Book",
+			})
+			rd.On("EmptyRuntimeObject").Return(&fakeBook{})
+
+			desired, _ := newMockRes()
+			desired.On("IsBeingDeleted").Return(true)
+			desired.On("Conditions").Return([]*ackv1alpha1.Condition{})
+			desired.On("ReplaceConditions", mock.Anything).Return()
+
+			rd.On("IsManaged", desired).Return(true)
+			rd.On("MarkUnmanaged", desired).Return()
+			rd.On("ResourceFromRuntimeObject", mock.Anything).Return(desired)
+			rd.On("Delta", mock.Anything, mock.Anything).Return(ackcompare.NewDelta())
+
+			rec, kc := newPreDeleteReconciler(rd)
+
+			rm := &ackmocks.AWSResourceManager{}
+			rm.On("ResolveReferences", mock.Anything, mock.Anything, desired).Return(desired, true, tc.err)
+			// What a generated ReadOne returns when a required field is unset.
+			rm.On("ReadOne", mock.Anything, desired).Return(nil, ackerr.NotFound)
+			rm.On("ClearResolvedReferences", mock.Anything).Return(desired)
+			rm.On("FilterSystemTags", mock.Anything, mock.Anything)
+			kc.On("Patch", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+
+			_, err := rec.reconcile(context.Background(), rm, desired)
+			if !tc.blocks {
+				require.NoError(err)
+				rm.AssertCalled(t, "ReadOne", mock.Anything, desired)
+				rd.AssertCalled(t, "MarkUnmanaged", desired)
+				return
+			}
+			require.ErrorIs(err, tc.err)
+			rm.AssertNotCalled(t, "ReadOne", mock.Anything, mock.Anything)
+			rm.AssertNotCalled(t, "Delete", mock.Anything, mock.Anything)
+			rd.AssertNotCalled(t, "MarkUnmanaged", mock.Anything)
+			desired.AssertCalled(t, "ReplaceConditions", mock.MatchedBy(func(cs []*ackv1alpha1.Condition) bool {
+				for _, c := range cs {
+					if c.Type == ackv1alpha1.ConditionTypeReferencesResolved {
+						return true
+					}
+				}
+				return false
+			}))
+		})
+	}
+}
+
 // TestPreDeleteSync_DescriptorImplementsDeltaForPreDelete verifies that when
 // the resource descriptor implements AWSResourceDescriptorWithPreDeleteDelta,
 // the DeltaForPreDelete method is used (not the standard Delta).
