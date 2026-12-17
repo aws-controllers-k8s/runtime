@@ -4803,3 +4803,68 @@ func TestReconcile_ShutdownDuringDelayedReadOneAfterCreate(t *testing.T) {
 		assert.Equal(t, shutdownGracePeriod, patchedAt.Sub(shutdownAt))
 	})
 }
+
+// TestHandleReconcileError_NotManagedRequeued verifies that a CR with
+// ACK.Terminal "Resource already exists" is looked at again after
+// requeueAfterNotManaged, since the resource may be one AWS is still
+// deleting, and that other terminal errors are still not requeued.
+func TestHandleReconcileError_NotManagedRequeued(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		message string
+		want    ctrlrt.Result
+	}{
+		{"not managed", ackcondition.NotManagedMessage, ctrlrt.Result{RequeueAfter: requeueAfterNotManaged}},
+		{"other terminal error", "some other terminal error", ctrlrt.Result{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require := require.New(t)
+			rd := &ackmocks.AWSResourceDescriptor{}
+			rec, kc := newPreDeleteReconciler(rd)
+			statusWriter := &ctrlrtclientmock.SubResourceWriter{}
+			kc.On("Status").Return(statusWriter)
+			statusWriter.On("Patch", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+
+			desired := newUResource(nil, map[string]interface{}{"name": "b"})
+			desired.obj.SetName("b")
+			latest := desired.DeepCopy()
+			msg := tc.message
+			ackcondition.SetTerminal(latest, corev1.ConditionTrue, &msg, nil)
+
+			result, err := rec.HandleReconcileError(context.Background(), desired, latest, ackerr.Terminal)
+			require.NoError(err)
+			require.Equal(tc.want, result)
+		})
+	}
+}
+
+// TestReconcilerAdoptOrCreate_CreatesWhenAdoptedResourceGone verifies that a
+// CR with adoption policy adopt-or-create creates its resource when the one
+// it adopted is gone, while a CR adopted with policy adopt does not (see
+// TestReconcilerAdoptedResourceNotFound_RecoverableCondition).
+func TestReconcilerAdoptOrCreate_CreatesWhenAdoptedResourceGone(t *testing.T) {
+	require := require.New(t)
+	ctx := context.TODO()
+
+	desired, _, metaObj := resourceMocks()
+	metaObj.SetAnnotations(map[string]string{
+		ackv1alpha1.AnnotationAdopted:        "true",
+		ackv1alpha1.AnnotationAdoptionPolicy: "adopt-or-create",
+	})
+	desired.On("ReplaceConditions", mock.Anything).Return()
+	desired.On("Conditions").Return([]*ackv1alpha1.Condition{})
+
+	createErr := errors.New("Create was called")
+	rm := &ackmocks.AWSResourceManager{}
+	rm.On("ResolveReferences", ctx, nil, desired).Return(desired, false, nil)
+	rm.On("ReadOne", ctx, mock.Anything).Return(nil, ackerr.NotFound).Once()
+	rm.On("Create", ctx, mock.Anything).Return(nil, createErr)
+	rm.On("IsSynced", ctx, mock.Anything).Return(false, nil)
+	rmf, _ := managerFactoryMocks(desired, desired, true)
+	r, _, scmd := reconcilerMocks(rmf)
+	rm.On("EnsureTags", ctx, mock.Anything, scmd).Return(nil)
+
+	_, err := r.Sync(ctx, rm, desired)
+	require.ErrorIs(err, createErr)
+	rm.AssertCalled(t, "Create", ctx, mock.Anything)
+}
