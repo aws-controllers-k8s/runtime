@@ -399,7 +399,10 @@ func (r *resourceReconciler) Reconcile(ctx context.Context, req ctrlrt.Request) 
 	}
 
 	region := r.getRegion(desired)
-	endpointURL := r.getEndpointURL(desired)
+	endpointURL, err := r.getEndpointURL(desired)
+	if err != nil {
+		return r.failBeforeSync(ctx, desired, selector, err)
+	}
 	gvk := r.rd.GroupVersionKind()
 
 	// If the user has specified a region that is different from the
@@ -2150,13 +2153,13 @@ func (r *resourceReconciler) getDeletionPolicy(
 	return r.cfg.DeletionPolicy
 }
 
-// getEndpointURL returns the AWS account that owns the supplied resource.
-// We look for the namespace associated endpoint url, if that is set we use it.
-// Otherwise if none of these annotations are set we use the endpoint url specified
-// in the configuration
+// getEndpointURL returns the endpoint URL for the supplied resource: the
+// namespace's endpoint-url annotation if it is set, otherwise the endpoint URL
+// in the controller configuration. It returns an error if the namespace's
+// endpoint URL is invalid or unsafe.
 func (r *resourceReconciler) getEndpointURL(
 	res acktypes.AWSResource,
-) string {
+) (string, error) {
 
 	// look for endpoint url in the namespace annotations
 	namespace := res.MetaObject().GetNamespace()
@@ -2165,11 +2168,17 @@ func (r *resourceReconciler) getEndpointURL(
 		endpointURL, ok = r.irsCache.Namespaces.GetEndpointURL(namespace)
 	}
 	if ok {
-		return endpointURL
+		if err := r.cfg.ValidateEndpointURL(endpointURL); err != nil {
+			return "", fmt.Errorf(
+				"%s annotation on namespace %q: %v",
+				ackv1alpha1.AnnotationEndpointURL, namespace, err,
+			)
+		}
+		return endpointURL, nil
 	}
 
-	// use controller configuration EndpointURL
-	return r.cfg.EndpointURL
+	// use controller configuration EndpointURL, checked in Config.Validate
+	return r.cfg.EndpointURL, nil
 }
 
 // getResyncPeriod returns the period of the recurring reconciler process which ensures the desired
