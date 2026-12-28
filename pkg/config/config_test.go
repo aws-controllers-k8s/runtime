@@ -229,3 +229,36 @@ func TestHTTPClientTimeoutFlag(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateEndpointURL(t *testing.T) {
+	for _, tc := range []struct {
+		endpoint    string
+		allowUnsafe bool
+		wantErr     string
+	}{
+		{endpoint: "https://s3.us-west-2.amazonaws.com"},
+		{endpoint: "https://localhost:4566/path"},
+		{endpoint: "http://localhost:4566", allowUnsafe: true},
+		{endpoint: "http://example.invalid", wantErr: "unsafe endpoint is not allowed"},
+		{endpoint: "HTTP://example.invalid", wantErr: "unsafe endpoint is not allowed"},
+		{endpoint: "example.invalid", allowUnsafe: true, wantErr: "must be an absolute https URL"},
+		{endpoint: "example.invalid:80", allowUnsafe: true, wantErr: "must be an absolute https URL"},
+		{endpoint: "ftp://example.invalid", allowUnsafe: true, wantErr: "must be an absolute https URL"},
+		{endpoint: "https://", wantErr: "must be an absolute https URL"},
+		{endpoint: "https://exa mple.invalid", wantErr: "invalid endpoint URL"},
+	} {
+		t.Run(tc.endpoint, func(t *testing.T) {
+			cfg := &Config{AllowUnsafeEndpointURL: tc.allowUnsafe}
+			err := cfg.ValidateEndpointURL(tc.endpoint)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}

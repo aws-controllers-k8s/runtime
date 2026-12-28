@@ -3114,6 +3114,122 @@ func reconcileRegionDrift(
 	return desired, err
 }
 
+func TestReconcile_NamespaceEndpointURL(t *testing.T) {
+	t.Run("http rejected", func(t *testing.T) {
+		desired, sc, err := reconcileNamespaceEndpointURL(t, ackcfg.Config{}, "http://example.invalid")
+		require.Error(t, err)
+		assert.Equal(t, `services.k8s.aws/endpoint-url annotation on namespace "default": `+
+			"using an unsafe endpoint is not allowed, set --allow-unsafe-aws-endpoint-urls to allow it", err.Error())
+		assertDriftConditions(t, desired, err)
+		sc.AssertNotCalled(t, "NewAWSConfig", mock.Anything, mock.Anything, mock.Anything,
+			mock.Anything, mock.Anything, mock.Anything)
+	})
+	t.Run("no scheme rejected", func(t *testing.T) {
+		desired, sc, err := reconcileNamespaceEndpointURL(t, ackcfg.Config{AllowUnsafeEndpointURL: true}, "example.invalid:80")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "must be an absolute https URL")
+		assertDriftConditions(t, desired, err)
+		sc.AssertNotCalled(t, "NewAWSConfig", mock.Anything, mock.Anything, mock.Anything,
+			mock.Anything, mock.Anything, mock.Anything)
+	})
+	for name, tc := range map[string]struct {
+		cfg      ackcfg.Config
+		endpoint string
+	}{
+		"https allowed":               {ackcfg.Config{}, "https://example.invalid"},
+		"http allowed when permitted": {ackcfg.Config{AllowUnsafeEndpointURL: true}, "http://localhost:4566"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, sc, err := reconcileNamespaceEndpointURL(t, tc.cfg, tc.endpoint)
+			require.EqualError(t, err, "stop")
+			sc.AssertCalled(t, "NewAWSConfig", mock.Anything, mock.Anything, &tc.endpoint,
+				mock.Anything, mock.Anything, mock.Anything)
+		})
+	}
+}
+
+// reconcileNamespaceEndpointURL reconciles a resource in a namespace whose
+// endpoint-url annotation is endpoint. NewAWSConfig returns an error, so the
+// reconciliation stops there if it gets that far.
+func reconcileNamespaceEndpointURL(
+	t *testing.T,
+	cfg ackcfg.Config,
+	endpoint string,
+) (*ackmocks.AWSResource, *ackmocks.ServiceController, error) {
+	ctx := context.TODO()
+	req := ctrlrt.Request{
+		NamespacedName: types.NamespacedName{Namespace: "default", Name: "mybook"},
+	}
+
+	desired, _, _ := resourceMocks()
+	ids := &ackmocks.AWSResourceIdentifiers{}
+	ids.On("Region").Return(nil)
+	ids.On("OwnerAccountID").Return(nil)
+	desired.On("Identifiers").Return(ids)
+	var conditions []*ackv1alpha1.Condition
+	desired.On("Conditions").Return(func() []*ackv1alpha1.Condition { return conditions })
+	desired.On(
+		"ReplaceConditions",
+		mock.AnythingOfType("[]*v1alpha1.Condition"),
+	).Run(func(args mock.Arguments) {
+		conditions = args.Get(0).([]*ackv1alpha1.Condition)
+	}).Return()
+
+	rd := &ackmocks.AWSResourceDescriptor{}
+	rd.On("GroupVersionKind").Return(schema.GroupVersionKind{
+		Group:   "test.services.k8s.aws",
+		Kind:    "Book",
+		Version: "v1alpha1",
+	})
+	rd.On("EmptyRuntimeObject").Return(&fakeBook{})
+	rd.On("ResourceFromRuntimeObject", mock.Anything).Return(desired)
+
+	sc := &ackmocks.ServiceController{}
+	sc.On("NewAWSConfig", mock.Anything, mock.Anything, mock.Anything, mock.Anything,
+		mock.Anything, mock.Anything,
+	).Return(aws.Config{}, errors.New("stop"))
+
+	fakeLogger := ctrlrtzap.New(ctrlrtzap.UseFlagOptions(&ctrlrtzap.Options{
+		Development: true,
+		Level:       zapcore.InfoLevel,
+	}))
+	kc := &ctrlrtclientmock.Client{}
+	statusWriter := &ctrlrtclientmock.SubResourceWriter{}
+	kc.On("Status").Return(statusWriter)
+	statusWriter.On("Patch", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	apiReader := &ctrlrtclientmock.Reader{}
+	apiReader.On("Get", mock.Anything, req.NamespacedName, mock.AnythingOfType("*runtime.fakeBook")).Return(nil)
+
+	carmCache := ackrtcache.New(fakeLogger, ackrtcache.Config{}, featuregate.FeatureGates{})
+	stopCh := make(chan struct{})
+	t.Cleanup(func() { close(stopCh) })
+	carmCache.Namespaces.Run(k8sfake.NewSimpleClientset(&corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "default",
+			Annotations: map[string]string{ackv1alpha1.AnnotationEndpointURL: endpoint},
+		},
+	}), stopCh)
+	require.Eventually(t, carmCache.Namespaces.HasSynced, 5*time.Second, 10*time.Millisecond)
+
+	cfg.Region = "us-west-2"
+	r := &resourceReconciler{
+		reconciler: reconciler{
+			sc:        sc,
+			kc:        kc,
+			apiReader: apiReader,
+			log:       fakeLogger,
+			cfg:       cfg,
+			carmCache: carmCache,
+			irsCache:  iamroleselector.NewCache(fakeLogger),
+			metrics:   ackmetrics.NewMetrics("test"),
+		},
+		rd: rd,
+	}
+
+	_, err := r.Reconcile(ctx, req)
+	return desired, sc, err
+}
+
 // conditionsInStatus is an AWSResource that keeps its conditions in the
 // status.conditions of its object, as the generated resources do, so that a
 // status patch built from it carries them. Its DeepCopy is a real copy, which

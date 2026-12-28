@@ -444,6 +444,22 @@ func (cfg *Config) Validate(ctx context.Context, options ...Option) error {
 	return nil
 }
 
+// ValidateEndpointURL returns an error if endpoint is not an absolute http or
+// https URL, or is not https and unsafe endpoint URLs are not allowed.
+func (cfg *Config) ValidateEndpointURL(endpoint string) error {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return fmt.Errorf("invalid endpoint URL: %v", err)
+	}
+	if (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return errors.New("invalid endpoint URL: must be an absolute https URL")
+	}
+	if u.Scheme != "https" && !cfg.AllowUnsafeEndpointURL {
+		return fmt.Errorf("using an unsafe endpoint is not allowed, set --%s to allow it", flagUnsafeAWSEndpointURLs)
+	}
+	return nil
+}
+
 func (cfg *Config) checkUnsafeEndpoint(endpoint *url.URL) error {
 	if !cfg.AllowUnsafeEndpointURL {
 		if endpoint.Scheme != "https" && endpoint.Host != "" {
