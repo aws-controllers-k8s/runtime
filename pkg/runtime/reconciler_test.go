@@ -1102,6 +1102,57 @@ func TestReconcilerAdoptResource(t *testing.T) {
 	rm.AssertNotCalled(t, "Delta", 0)
 }
 
+func TestReconcilerAdoptCommitsOwnershipWithImportedSpec(t *testing.T) {
+	ctx := context.Background()
+	const finalizer = "finalizers.test.services.k8s.aws/Thing"
+	desired := newUResource(map[string]string{
+		ackv1alpha1.AnnotationAdoptionPolicy: "adopt",
+		ackv1alpha1.AnnotationAdoptionFields: `{"name":"example"}`,
+	}, map[string]interface{}{"name": "example"})
+	observed := desired.DeepCopy().(*uResource)
+	require.NoError(t, k8sobj.SetNestedField(observed.obj.Object, "imported", "spec", "description"))
+
+	rmf, rd := managerFactoryMocks(desired, observed, false)
+	// Allow a separate metadata patch to reach the payload assertion below.
+	rd.On("ResourceFromRuntimeObject", mock.Anything).Return(func(obj client.Object) acktypes.AWSResource {
+		return &uResource{obj: obj.(*k8sobj.Unstructured)}
+	}).Maybe()
+	r, kc, scmd := reconcilerMocks(rmf)
+	rm := &ackmocks.AWSResourceManager{}
+	rm.On("ResolveReferences", ctx, nil, desired).Return(desired, false, nil)
+	rm.On("EnsureTags", ctx, mock.Anything, scmd).Return(nil)
+	rm.On("ReadOne", ctx, mock.Anything).Return(observed, nil)
+	rm.On("FilterSystemTags", mock.Anything, mock.Anything).Return()
+	rm.On("ClearResolvedReferences", mock.Anything).Return(func(res acktypes.AWSResource) acktypes.AWSResource { return res })
+	rd.On("IsManaged", desired).Return(false)
+	rd.On("MarkManaged", observed).Run(func(mock.Arguments) {
+		observed.obj.SetFinalizers([]string{finalizer})
+	})
+	rd.On("MarkAdopted", observed).Run(func(mock.Arguments) {
+		annotations := observed.obj.GetAnnotations()
+		annotations[ackv1alpha1.AnnotationAdopted] = "true"
+		observed.obj.SetAnnotations(annotations)
+	})
+
+	status := acceptStatusPatches(kc)
+	denied := errors.New("spec write rejected")
+	kc.On("Patch", mock.Anything, mock.Anything, mock.Anything).Once().Run(func(args mock.Arguments) {
+		status.AssertNumberOfCalls(t, "Patch", 1)
+		data, err := args.Get(2).(client.Patch).Data(args.Get(1).(client.Object))
+		require.NoError(t, err)
+		assert.JSONEq(t, `{
+			"metadata": {"annotations": {"services.k8s.aws/adopted": "true"},
+			             "finalizers": ["finalizers.test.services.k8s.aws/Thing"]},
+			"spec": {"description": "imported"}
+		}`, string(data))
+	}).Return(denied)
+
+	_, err := r.Sync(ctx, rm, desired)
+	require.ErrorIs(t, err, denied)
+	kc.AssertNumberOfCalls(t, "Patch", 1)
+	rm.AssertNumberOfCalls(t, "Update", 0)
+}
+
 func TestReconcilerAdoptedResourceNotFound_RecoverableCondition(t *testing.T) {
 	assertNotFoundSetsRecoverableCondition(t, map[string]string{
 		ackv1alpha1.AnnotationAdopted: "true",
