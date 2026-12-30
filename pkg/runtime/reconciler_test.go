@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -770,6 +771,282 @@ func TestReconcile_RecreatedResourceStatus(t *testing.T) {
 			assert.Equal(t, corev1.ConditionTrue, synced.Status)
 		})
 	}
+}
+
+// deletableResource is a statusResource whose deletion follows the
+// deletionTimestamp of its object.
+type deletableResource struct{ statusResource }
+
+func (r deletableResource) IsBeingDeleted() bool { return r.obj.GetDeletionTimestamp() != nil }
+
+func (r deletableResource) DeepCopy() acktypes.AWSResource {
+	return deletableResource{r.statusResource.DeepCopy().(statusResource)}
+}
+
+func (r deletableResource) SetStatus(from acktypes.AWSResource) {
+	r.statusResource.SetStatus(from.(deletableResource).statusResource)
+}
+
+// unsavedStatusHarness runs Reconcile against a fake API server and a fake AWS
+// for a managed CR whose resource ReadOne finds only by the ID in the status,
+// like an IAM Policy by its ARN.
+type unsavedStatusHarness struct {
+	r   *resourceReconciler
+	cr  *k8sobj.Unstructured // as the API server stores it; nil if it is gone
+	ids []string             // the resources in AWS
+	// The error of every status patch.
+	patchErr error
+	// Runs at the start of ReadOne, if set.
+	onReadOne func()
+	// The calls of the last reconcile.
+	calls []string
+}
+
+func newUnsavedStatusHarness(t *testing.T) *unsavedStatusHarness {
+	t.Helper()
+	// One attempt right after Create, so the test does not wait.
+	b := statusAfterCreateBackoff
+	t.Cleanup(func() { statusAfterCreateBackoff = b })
+	statusAfterCreateBackoff = wait.Backoff{Steps: 1}
+
+	h := &unsavedStatusHarness{}
+	h.newCR("uid-1")
+	call := func(name string) { h.calls = append(h.calls, name) }
+	withStatus := func(r acktypes.AWSResource, status map[string]interface{}) acktypes.AWSResource {
+		out := r.DeepCopy().(deletableResource)
+		out.obj.Object["status"] = status
+		return out
+	}
+	idOf := func(r acktypes.AWSResource) string {
+		id, _, _ := k8sobj.NestedString(r.(deletableResource).obj.Object, "status", "id")
+		return id
+	}
+
+	apiReader := &ctrlrtclientmock.Reader{}
+	apiReader.On("Get", mock.Anything, mock.Anything, mock.Anything).Return(
+		func(_ context.Context, _ types.NamespacedName, obj client.Object, _ ...client.GetOption) error {
+			if h.cr == nil {
+				return apierrors.NewNotFound(schema.GroupResource{Resource: "books"}, "mybook")
+			}
+			h.cr.DeepCopyInto(obj.(*k8sobj.Unstructured))
+			return nil
+		},
+	)
+	statusWriter := &ctrlrtclientmock.SubResourceWriter{}
+	statusWriter.On("Patch", mock.Anything, mock.Anything, mock.Anything).Return(
+		func(_ context.Context, obj client.Object, p client.Patch, _ ...client.SubResourcePatchOption) error {
+			call("status patch")
+			if h.patchErr != nil {
+				return h.patchErr
+			}
+			data, err := p.Data(obj)
+			require.NoError(t, err)
+			var patch struct{ Status map[string]interface{} }
+			require.NoError(t, json.Unmarshal(data, &patch))
+			// A JSON merge patch of the status, whose fields are all scalars
+			// or lists here.
+			for k, v := range patch.Status {
+				if v == nil {
+					k8sobj.RemoveNestedField(h.cr.Object, "status", k)
+				} else {
+					require.NoError(t, k8sobj.SetNestedField(h.cr.Object, v, "status", k))
+				}
+			}
+			return nil
+		},
+	)
+	kc := &ctrlrtclientmock.Client{}
+	kc.On("Status").Return(statusWriter)
+	kc.On("Patch", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+
+	rm := &ackmocks.AWSResourceManager{}
+	rm.On("ResolveReferences", mock.Anything, mock.Anything, mock.Anything).Return(
+		func(_ context.Context, _ client.Reader, r acktypes.AWSResource) acktypes.AWSResource {
+			return r
+		}, false, nil,
+	)
+	rm.On("EnsureTags", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	rm.On("ReadOne", mock.Anything, mock.Anything).Return(
+		func(_ context.Context, r acktypes.AWSResource) (acktypes.AWSResource, error) {
+			call("ReadOne")
+			if h.onReadOne != nil {
+				h.onReadOne()
+			}
+			if id := idOf(r); slices.Contains(h.ids, id) {
+				return withStatus(r, map[string]interface{}{"id": id, "state": "available"}), nil
+			}
+			return nil, ackerr.NotFound
+		},
+	)
+	rm.On("Create", mock.Anything, mock.Anything).Return(
+		func(_ context.Context, r acktypes.AWSResource) (acktypes.AWSResource, error) {
+			call("Create")
+			id := fmt.Sprintf("id-%d", len(h.ids)+1)
+			h.ids = append(h.ids, id)
+			return withStatus(r, map[string]interface{}{"id": id, "state": "pending"}), nil
+		},
+	)
+	rm.On("Delete", mock.Anything, mock.Anything).Return(
+		func(_ context.Context, r acktypes.AWSResource) (acktypes.AWSResource, error) {
+			call("Delete")
+			h.ids = slices.DeleteFunc(h.ids, func(id string) bool { return id == idOf(r) })
+			return nil, nil
+		},
+	)
+	rm.On("LateInitialize", mock.Anything, mock.Anything).Return(
+		func(_ context.Context, r acktypes.AWSResource) acktypes.AWSResource { return r }, nil,
+	)
+	rm.On("IsSynced", mock.Anything, mock.Anything).Return(true, nil)
+	rm.On("ClearResolvedReferences", mock.Anything).Return(
+		func(r acktypes.AWSResource) acktypes.AWSResource { return r },
+	)
+	rm.On("FilterSystemTags", mock.Anything, mock.Anything)
+
+	rd := &ackmocks.AWSResourceDescriptor{}
+	rd.On("GroupVersionKind").Return(k8srtschema.GroupVersionKind{
+		Group: "bookstore.services.k8s.aws", Kind: "Book", Version: "v1alpha1",
+	})
+	rd.On("EmptyRuntimeObject").Return(func() client.Object { return &k8sobj.Unstructured{} })
+	rd.On("ResourceFromRuntimeObject", mock.Anything).Return(
+		func(obj client.Object) acktypes.AWSResource {
+			return deletableResource{statusResource{&uResource{obj: obj.(*k8sobj.Unstructured)}}}
+		},
+	)
+	rd.On("IsManaged", mock.Anything).Return(true)
+	rd.On("MarkUnmanaged", mock.Anything).Return()
+	rd.On("Delta", mock.Anything, mock.Anything).Return(ackcompare.NewDelta())
+
+	rmf := &ackmocks.AWSResourceManagerFactory{}
+	rmf.On("ResourceDescriptor").Return(rd)
+	rmf.On("RequeueOnSuccessSeconds").Return(0)
+	rmf.On("ManagerFor", mock.Anything, mock.Anything, mock.Anything, mock.Anything,
+		mock.Anything, mock.Anything, mock.Anything, mock.Anything,
+	).Return(rm, nil)
+
+	sc := &ackmocks.ServiceController{}
+	sc.On("GetMetadata").Return(acktypes.ServiceControllerMetadata{})
+	sc.On("NewAWSConfig", mock.Anything, mock.Anything, mock.Anything, mock.Anything,
+		mock.Anything, mock.Anything,
+	).Return(aws.Config{}, nil)
+
+	logger := ctrlrtzap.New(ctrlrtzap.UseFlagOptions(&ctrlrtzap.Options{
+		Development: true,
+		Level:       zapcore.InfoLevel,
+	}))
+	r := NewReconcilerWithClient(
+		sc, kc, rmf, logger, ackcfg.Config{DeletionPolicy: ackv1alpha1.DeletionPolicyDelete},
+		ackmetrics.NewMetrics("bookstore"),
+		ackrtcache.Caches{Namespaces: ackrtcache.NewNamespaceCache(logger, nil, nil)},
+		iamroleselector.NewCache(logger),
+	)
+	rr, ok := r.(*resourceReconciler)
+	require.True(t, ok)
+	rr.apiReader = apiReader
+	h.r = rr
+	return h
+}
+
+// newCR stores a CR without a status, as if just created.
+func (h *unsavedStatusHarness) newCR(uid types.UID) {
+	h.cr = newStatusResource(map[string]interface{}{}).obj
+	h.cr.SetUID(uid)
+}
+
+func (h *unsavedStatusHarness) reconcile() error {
+	h.calls = nil
+	_, err := h.r.Reconcile(context.TODO(), ctrlrt.Request{
+		NamespacedName: types.NamespacedName{Namespace: "default", Name: "mybook"},
+	})
+	return err
+}
+
+// storedID returns the ID in the status that the API server stores.
+func (h *unsavedStatusHarness) storedID() string {
+	id, _, _ := k8sobj.NestedString(h.cr.Object, "status", "id")
+	return id
+}
+
+// No status patch of the reconcile that creates the resource succeeds. The
+// reconciles after it make no AWS call until the API server has stored what
+// Create returned, and then find the resource instead of creating another.
+func TestReconcile_StatusOfCreatedIsSavedLater(t *testing.T) {
+	h := newUnsavedStatusHarness(t)
+	h.patchErr = apierrors.NewServiceUnavailable("etcdserver: request timed out")
+	require.ErrorIs(t, h.reconcile(), h.patchErr, "the reconcile must be retried")
+	assert.Equal(t, []string{"ReadOne", "Create", "status patch", "ReadOne", "status patch"}, h.calls)
+
+	require.ErrorIs(t, h.reconcile(), h.patchErr)
+	assert.Equal(t, []string{"status patch"}, h.calls)
+	assert.Empty(t, h.storedID())
+
+	h.patchErr = nil
+	require.NoError(t, h.reconcile())
+	assert.Equal(t, []string{"status patch", "ReadOne", "status patch"}, h.calls)
+	assert.Equal(t, "id-1", h.storedID())
+	assert.Equal(t, []string{"id-1"}, h.ids)
+
+	// Nothing is left to save.
+	require.NoError(t, h.reconcile())
+	assert.Equal(t, "ReadOne", h.calls[0])
+}
+
+// The status patch at the end of the reconcile succeeds where the one right
+// after Create failed: the next reconcile has nothing to save.
+func TestReconcile_StatusOfCreatedIsSavedAtTheEnd(t *testing.T) {
+	h := newUnsavedStatusHarness(t)
+	h.patchErr = apierrors.NewServiceUnavailable("etcdserver: request timed out")
+	readOnes := 0
+	h.onReadOne = func() {
+		if readOnes++; readOnes == 2 {
+			h.patchErr = nil
+		}
+	}
+	require.NoError(t, h.reconcile())
+	assert.Equal(t, "id-1", h.storedID())
+	require.NoError(t, h.reconcile())
+	assert.Equal(t, "ReadOne", h.calls[0])
+	assert.Equal(t, []string{"id-1"}, h.ids)
+}
+
+// A CR deleted before its status is stored still deletes the resource.
+func TestReconcile_StatusOfCreatedIsSavedBeforeDelete(t *testing.T) {
+	h := newUnsavedStatusHarness(t)
+	h.patchErr = apierrors.NewServiceUnavailable("etcdserver: request timed out")
+	require.Error(t, h.reconcile())
+	require.Equal(t, []string{"id-1"}, h.ids)
+
+	h.patchErr = nil
+	now := metav1.Now()
+	h.cr.SetDeletionTimestamp(&now)
+	require.NoError(t, h.reconcile())
+	assert.Contains(t, h.calls, "Delete")
+	assert.Empty(t, h.ids)
+}
+
+// The status belongs to one CR: another one with the same name does not get
+// it, and it is dropped once the CR is gone.
+func TestReconcile_StatusOfCreatedIsNotSavedToAnotherCR(t *testing.T) {
+	unavailable := apierrors.NewServiceUnavailable("etcdserver: request timed out")
+	t.Run("created again", func(t *testing.T) {
+		h := newUnsavedStatusHarness(t)
+		h.patchErr = unavailable
+		require.Error(t, h.reconcile())
+
+		h.patchErr = nil
+		h.newCR("uid-2")
+		require.NoError(t, h.reconcile())
+		assert.Equal(t, "id-2", h.storedID())
+	})
+	t.Run("gone", func(t *testing.T) {
+		h := newUnsavedStatusHarness(t)
+		h.patchErr = unavailable
+		require.Error(t, h.reconcile())
+
+		h.cr = nil
+		require.NoError(t, h.reconcile())
+		_, unsaved := h.r.unsavedStatus.Load(types.NamespacedName{Namespace: "default", Name: "mybook"})
+		assert.False(t, unsaved)
+	})
 }
 
 // The status is patched with what Create returned before ReadOne, which may
