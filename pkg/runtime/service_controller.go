@@ -22,7 +22,9 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
+	authorizationv1 "k8s.io/api/authorization/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
@@ -209,25 +211,21 @@ func (c *serviceController) BindControllerManager(mgr ctrlrt.Manager, cfg ackcfg
 
 	carmCache := ackrtcache.New(c.log, ackrtcache.Config{
 		WatchScope: namespaces,
-		// Default to ignoring the kube-system, kube-public, and
-		// kube-node-lease namespaces.
-		// NOTE: Maybe we should make this configurable? It's not clear that
-		// we'd ever want to watch these namespaces.
-		Ignored: []string{
-			NamespaceKubeSystem,
-			NamespaceKubePublic,
-			NamespaceKubeNodeLease,
-		}},
-		cfg.FeatureGates,
-	)
+		Ignored:    defaultIgnoredNamespaces(),
+	}, cfg.FeatureGates)
 	clusterConfig := mgr.GetConfig()
 	clientSet, err := kubernetes.NewForConfig(clusterConfig)
 	if err != nil {
 		return err
 	}
-	// The caches are only used for cross account resource management. We
-	// want to run them only when --enable-carm is set to true and
-	// --watch-namespace is set to zero or more than one namespaces.
+	// The CARM caches back cross account resource management and the CARM
+	// namespace annotations (owner account, region, endpoint URL). We run
+	// them only when --enable-carm is set to true and --watch-namespace is
+	// set to zero or more than one namespaces, since the namespace informer
+	// needs cluster-wide list/watch on namespaces. The namespace
+	// deletion-policy annotation does not depend on CARM: see
+	// deletionPolicyNamespaceCache.
+	carmRunning := false
 	if cfg.EnableCARM {
 		if len(namespaces) == 1 {
 			c.log.V(0).Info("--enable-carm is set to true but --watch-namespace is set to a single namespace. CARM will not be enabled.")
@@ -239,6 +237,7 @@ func (c *serviceController) BindControllerManager(mgr ctrlrt.Manager, cfg ackcfg
 			ctx := context.TODO()
 			synced := carmCache.WaitForCachesToSync(ctx)
 			c.log.Info("Waited for the caches to sync", "synced", synced)
+			carmRunning = true
 		}
 	}
 
@@ -287,6 +286,10 @@ func (c *serviceController) BindControllerManager(mgr ctrlrt.Manager, cfg ackcfg
 		c.log.Info("Waited for the IAMRoleSelector cache to sync", "synced", synced)
 	}
 
+	deletionPolicyNamespaces := c.deletionPolicyNamespaceCache(
+		cfg, namespaces, carmRunning, carmCache, irsCache, clientSet,
+	)
+
 	// Filter the resource manager factories
 	filteredRMFs := c.rmFactories
 	if len(reconcileResources) > 0 {
@@ -305,7 +308,9 @@ func (c *serviceController) BindControllerManager(mgr ctrlrt.Manager, cfg ackcfg
 	}
 
 	bind := func(rmf acktypes.AWSResourceManagerFactory) error {
-		rec := NewReconciler(c, rmf, c.log, cfg, c.metrics, carmCache, irsCache)
+		rec := newReconcilerWithClient(
+			c, nil, rmf, c.log, cfg, c.metrics, carmCache, irsCache, deletionPolicyNamespaces,
+		)
 		if err := rec.BindControllerManager(mgr); err != nil {
 			return err
 		}
@@ -391,6 +396,105 @@ func (c *serviceController) lazyBinder(
 			}
 		}
 	})
+}
+
+// namespaceAccessReviewTimeout bounds the SelfSubjectAccessReview requests made
+// at startup to decide whether the namespace informer can run.
+const namespaceAccessReviewTimeout = 10 * time.Second
+
+// defaultIgnoredNamespaces returns the namespaces the namespace caches ignore.
+// NOTE: Maybe we should make this configurable? It's not clear that we'd ever
+// want to watch these namespaces.
+func defaultIgnoredNamespaces() []string {
+	return []string{
+		NamespaceKubeSystem,
+		NamespaceKubePublic,
+		NamespaceKubeNodeLease,
+	}
+}
+
+// deletionPolicyNamespaceCache returns the running namespace cache the
+// reconcilers read the namespace deletion-policy annotation from:
+//
+//   - the CARM namespace cache, if CARM is running;
+//   - the IAMRoleSelector namespace cache, if its feature gate is enabled;
+//   - otherwise, unless --watch-namespace is a single namespace, a dedicated
+//     namespace cache, started only if the controller may list and watch
+//     namespaces cluster-wide. Startup does not wait for it to sync.
+//
+// It returns nil when no namespace cache can run. The reconcilers then read
+// the Namespace from the API server when a resource is deleted.
+//
+// The CARM namespace cache is not started for this purpose, because it also
+// backs the CARM namespace annotations (owner account, region, endpoint URL),
+// which must stay gated on CARM.
+func (c *serviceController) deletionPolicyNamespaceCache(
+	cfg ackcfg.Config,
+	namespaces []string,
+	carmRunning bool,
+	carmCache ackrtcache.Caches,
+	irsCache *iamroleselector.Cache,
+	clientSet kubernetes.Interface,
+) *ackrtcache.NamespaceCache {
+	switch {
+	case carmRunning:
+		return carmCache.Namespaces
+	case cfg.FeatureGates.IsEnabled(featuregate.IAMRoleSelector) && irsCache != nil:
+		return irsCache.Namespaces
+	case len(namespaces) == 1:
+		// An informer would need cluster-wide list/watch on namespaces to
+		// cache a single one; reading it on delete only needs a namespaced
+		// Role.
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), namespaceAccessReviewTimeout)
+	defer cancel()
+	allowed, err := canListAndWatchNamespaces(ctx, clientSet)
+	if err != nil || !allowed {
+		c.log.Info(
+			"not starting the namespace cache for the namespace deletion-policy annotation; "+
+				"namespaces will be read from the API server when resources are deleted",
+			"reason", namespaceCacheSkipReason(err),
+		)
+		return nil
+	}
+	nsCache := ackrtcache.NewNamespaceCache(c.log, namespaces, defaultIgnoredNamespaces())
+	nsCache.Run(clientSet, make(chan struct{}))
+	c.log.Info("started the namespace cache for the namespace deletion-policy annotation")
+	return nsCache
+}
+
+func namespaceCacheSkipReason(err error) string {
+	if err != nil {
+		return fmt.Sprintf("could not check list/watch access on namespaces: %v", err)
+	}
+	return "list/watch on namespaces is not allowed"
+}
+
+// canListAndWatchNamespaces reports whether the controller may list and watch
+// namespaces cluster-wide, which a namespace informer needs.
+func canListAndWatchNamespaces(ctx context.Context, clientSet kubernetes.Interface) (bool, error) {
+	for _, verb := range []string{"list", "watch"} {
+		review, err := clientSet.AuthorizationV1().SelfSubjectAccessReviews().Create(ctx,
+			&authorizationv1.SelfSubjectAccessReview{
+				Spec: authorizationv1.SelfSubjectAccessReviewSpec{
+					ResourceAttributes: &authorizationv1.ResourceAttributes{
+						Verb:     verb,
+						Resource: "namespaces",
+					},
+				},
+			},
+			metav1.CreateOptions{},
+		)
+		if err != nil {
+			return false, err
+		}
+		if !review.Status.Allowed {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // GetMetadata returns the metadata associated with the service controller.
