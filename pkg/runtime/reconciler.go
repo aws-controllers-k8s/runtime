@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws/arn"
@@ -110,6 +111,10 @@ type resourceReconciler struct {
 	rmf          acktypes.AWSResourceManagerFactory
 	rd           acktypes.AWSResourceDescriptor
 	resyncPeriod time.Duration
+	// unsavedStatus holds, by the CR's types.NamespacedName, the CR with the
+	// status that Create returned and the API server has not stored yet. See
+	// saveStatusOfCreated.
+	unsavedStatus sync.Map
 }
 
 // GroupVersionKind returns the string containing the API group, version and
@@ -301,8 +306,12 @@ func (r *resourceReconciler) Reconcile(ctx context.Context, req ctrlrt.Request) 
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			// resource wasn't found. just ignore these.
+			r.unsavedStatus.Delete(req.NamespacedName)
 			return ctrlrt.Result{}, nil
 		}
+		return ctrlrt.Result{}, err
+	}
+	if err = r.saveStatusOfCreated(ctx, desired); err != nil {
 		return ctrlrt.Result{}, err
 	}
 	latest := desired.DeepCopy()
@@ -1068,7 +1077,8 @@ func (r *resourceReconciler) createResource(
 // such as a state that Create reported as pending.
 //
 // A failure is only logged: the status patch at the end of the reconcile tries
-// again. When the failure does not show that the API server rejected the
+// again, and if that fails too, saveStatusOfCreated does so at the start of the
+// next one. When the failure does not show that the API server rejected the
 // patch, such as a timeout or a dropped connection, the patch may have been
 // applied all the same, and stored's status is read again from the API server;
 // failing that, or when statusAfterCreateTimeout has run out, it is emptied, so
@@ -1127,15 +1137,11 @@ func (r *resourceReconciler) patchStatusAfterCreate(
 		"unable to patch the status right after create, the end of the reconcile tries again",
 		"error", err.Error(),
 	)
+	r.unsavedStatus.Store(namespacedName(stored), written)
 	if !maybeApplied {
 		return
 	}
-	current, err := r.getAWSResource(ctx, ctrlrt.Request{
-		NamespacedName: types.NamespacedName{
-			Namespace: stored.MetaObject().GetNamespace(),
-			Name:      stored.MetaObject().GetName(),
-		},
-	})
+	current, err := r.getAWSResource(ctx, ctrlrt.Request{NamespacedName: namespacedName(stored)})
 	if err != nil {
 		rlog.Info(
 			"unable to read the status after a failed patch, the end of the reconcile writes all of it",
@@ -1144,6 +1150,54 @@ func (r *resourceReconciler) patchStatusAfterCreate(
 		current = r.rd.ResourceFromRuntimeObject(r.rd.EmptyRuntimeObject())
 	}
 	setStatusWithoutConditions(stored, current)
+}
+
+// saveStatusOfCreated patches the CR's status with what an earlier reconcile's
+// Create returned, if no status patch of that reconcile succeeded, and sets it
+// on desired, the CR as just read from the API server.
+//
+// It runs before anything else in the reconcile. Without the identifiers of the
+// resource, ReadOne may not find it, and Create would run again: it makes a
+// duplicate, or fails because the name is taken, and then the finalizer is
+// removed and the resource is orphaned. So while the patch fails, its error is
+// returned and the reconcile is retried with backoff.
+//
+// The status is kept in memory only: it is lost if the controller stops before
+// the API server stores it.
+func (r *resourceReconciler) saveStatusOfCreated(
+	ctx context.Context,
+	desired acktypes.AWSResource,
+) error {
+	key := namespacedName(desired)
+	unsaved, ok := r.unsavedStatus.Load(key)
+	if !ok {
+		return nil
+	}
+	created := unsaved.(acktypes.AWSResource)
+	if created.MetaObject().GetUID() == desired.MetaObject().GetUID() {
+		written := desired.DeepCopy()
+		setStatusWithoutConditions(written, created)
+		err := r.kc.Status().Patch(ctx,
+			written.DeepCopy().RuntimeObject(),
+			client.MergeFrom(desired.DeepCopy().RuntimeObject()),
+		)
+		if client.IgnoreNotFound(err) != nil {
+			return errors.Wrap(err, "saving the status of the created resource")
+		}
+		setStatusWithoutConditions(desired, written)
+	}
+	// Otherwise the CR was deleted and created again, and the status is not
+	// its own.
+	r.unsavedStatus.Delete(key)
+	return nil
+}
+
+// namespacedName returns the namespace and name of the CR of res.
+func namespacedName(res acktypes.AWSResource) types.NamespacedName {
+	return types.NamespacedName{
+		Namespace: res.MetaObject().GetNamespace(),
+		Name:      res.MetaObject().GetName(),
+	}
 }
 
 // isRejectedPatch returns true if err shows that the API server did not apply
@@ -1958,10 +2012,20 @@ func (r *resourceReconciler) HandleReconcileError(
 		// before resource is marked as managed.
 		// It is okay to patch status when resource is not present due to deletion
 		// because a NotFound error is thrown which will be ignored.
-		// TODO(jaypipes): A failed patch is ignored here, except for
-		// ackerr.Terminal below; there may be a more robust way to handle
-		// failures of the patch for the other results.
+		// TODO(jaypipes): A failed patch is ignored here, except for the two
+		// cases below; there may be a more robust way to handle failures of
+		// the patch for the other results.
 		patchErr := r.patchResourceStatus(ctx, desired, latest)
+		// The status patch right after Create failed, so only this one stores
+		// the identifiers of the created resource. If it fails too, return its
+		// error, so the reconcile is retried and saveStatusOfCreated patches
+		// them.
+		if _, unsaved := r.unsavedStatus.Load(namespacedName(desired)); unsaved {
+			if patchErr != nil {
+				return ctrlrt.Result{}, patchErr
+			}
+			r.unsavedStatus.Delete(namespacedName(desired))
+		}
 		// A resource that ends with ackerr.Terminal is not requeued, and only
 		// this patch stores the ACK.Terminal condition that says why. If it
 		// fails, return its error, so the reconcile is retried until the
