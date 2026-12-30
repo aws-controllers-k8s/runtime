@@ -91,6 +91,14 @@ const (
 	// format of the requied fields to do a ReadOne when attempting to force-adopt
 	// a Resource
 	AnnotationAdoptionFields = AnnotationPrefix + "adoption-fields"
+	// AnnotationResolvedReferences is an annotation the controller writes. Its
+	// value is a JSON merge patch of the spec with the fields that the last
+	// successful resolution of the resource's references filled, such as the
+	// cluster name a Nodegroup's clusterRef points to. The delete path uses
+	// them when it cannot resolve the references again (the referenced
+	// resource is gone, not synced or terminal), so it can still find and
+	// delete the AWS resource.
+	AnnotationResolvedReferences = AnnotationPrefix + "resolved-references"
 	// AnnotationIgnoreFieldDrift is an annotation whose value is a
 	// comma-separated list of dotted, JSON-style field paths (e.g.
 	// "spec.description, spec.someConfig"). For each listed field, the ACK
