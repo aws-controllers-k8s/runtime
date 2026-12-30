@@ -49,6 +49,7 @@ import (
 	ackv1alpha1 "github.com/aws-controllers-k8s/runtime/apis/core/v1alpha1"
 	mocks "github.com/aws-controllers-k8s/runtime/mocks/pkg/types"
 	ackcfg "github.com/aws-controllers-k8s/runtime/pkg/config"
+	"github.com/aws-controllers-k8s/runtime/pkg/featuregate"
 	acktypes "github.com/aws-controllers-k8s/runtime/pkg/types"
 )
 
@@ -254,6 +255,40 @@ func TestBindControllerManagerStashesCfg(t *testing.T) {
 	require.Nil(err)
 
 	require.Equal(7*time.Second, sc.cfg.HTTPClientTimeout)
+}
+
+func TestBindControllerManager_IAMRoleSelectorCacheNeverSyncs(t *testing.T) {
+	require := require.New(t)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(server.Close)
+
+	sc := &serviceController{
+		ServiceControllerMetadata: acktypes.ServiceControllerMetadata{
+			ServiceAlias:    "irstest",
+			ServiceAPIGroup: "irstest.services.k8s.aws",
+		},
+	}
+	sc.log = ctrlrtzap.New(ctrlrtzap.UseDevMode(true))
+
+	mgr := &fakeManager{restCfg: &rest.Config{Host: server.URL}}
+	cfg := ackcfg.Config{
+		FeatureGates: featuregate.FeatureGates{
+			featuregate.IAMRoleSelector: {Stage: featuregate.Alpha, Enabled: true},
+		},
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- sc.BindControllerManager(mgr, cfg) }()
+	select {
+	case err := <-done:
+		require.NoError(err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("BindControllerManager blocked on the IAMRoleSelector cache sync")
+	}
+	require.Empty(mgr.runnables)
 }
 
 // newFieldExportInstalledAPIServer starts an httptest server that serves the
