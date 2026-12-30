@@ -228,6 +228,10 @@ func mockFieldExportList() []ackv1alpha1.FieldExport {
 	differentSourceKind.Spec.From.Resource.Kind = "some-other-kind"
 	notFinalized := fieldExportConfigMap(FieldExportNamespace, "export-5")
 	notFinalized.Finalizers = []string{}
+	// The same Kind and name in another controller's API group, such as
+	// eks.services.k8s.aws Cluster and ecs.services.k8s.aws Cluster.
+	differentSourceGroup := fieldExportConfigMap(FieldExportNamespace, "export-6")
+	differentSourceGroup.Spec.From.Resource.Group = "other.services.k8s.aws"
 
 	return []ackv1alpha1.FieldExport{
 		*defaultConfigMap,
@@ -235,6 +239,7 @@ func mockFieldExportList() []ackv1alpha1.FieldExport {
 		*differentSourceName,
 		*differentSourceKind,
 		*notFinalized,
+		*differentSourceGroup,
 	}
 }
 

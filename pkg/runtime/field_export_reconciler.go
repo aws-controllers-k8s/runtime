@@ -431,7 +431,12 @@ func (r *fieldExportReconciler) GetFieldExportsForResource(
 		}
 
 		// Check the reference matches our source resource
-		if !strings.EqualFold(export.Spec.From.Resource.Kind, gk.Kind) ||
+		// Several controllers have a Kind of the same name (Cluster in eks,
+		// ecs, kafka, ...), so match the API group as well. Without it, an
+		// event of another controller's resource with the same Kind and name
+		// would export that resource's field.
+		if export.Spec.From.Resource.Group != gk.Group ||
+			!strings.EqualFold(export.Spec.From.Resource.Kind, gk.Kind) ||
 			!strings.EqualFold(*export.Spec.From.Resource.Name, nsn.Name) {
 			continue
 		}
