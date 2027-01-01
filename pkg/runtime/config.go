@@ -76,18 +76,21 @@ func (c *serviceController) NewAWSConfig(
 	if c.cfg.HTTPClientTimeout > 0 {
 		httpClient = httpClient.WithTimeout(c.cfg.HTTPClientTimeout)
 	}
-	client := &clientWithUserAgent{
-		client:    httpClient,
-		userAgent: val,
-	}
-
 	awsCfg, err := config.LoadDefaultConfig(
 		ctx,
 		config.WithRegion(string(region)),
-		config.WithHTTPClient(client),
+		config.WithHTTPClient(httpClient),
 	)
 	if err != nil {
 		return awsCfg, err
+	}
+
+	// The SDK needs the raw *awshttp.BuildableClient to apply AWS_CA_BUNDLE /
+	// ca_bundle (community#2915), so the User-Agent wrapper is applied after
+	// loading rather than passed into LoadDefaultConfig.
+	awsCfg.HTTPClient = &clientWithUserAgent{
+		client:    awsCfg.HTTPClient,
+		userAgent: val,
 	}
 
 	if endpointURL != nil && *endpointURL != "" {
